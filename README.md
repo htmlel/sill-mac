@@ -33,7 +33,7 @@ Finder isn't shown on the bar.
 
 ## What you need
 
-- macOS 14 or later.
+- macOS Tahoe (26) or later.
   - Tested on a MacBook Air (13-inch, M4, 2025) with macOS Tahoe 26.6.2 and
     one external display. Other Macs should work but are untested.
 - Sill only appears on the main display (the one with the menu bar).
