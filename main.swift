@@ -643,6 +643,29 @@ final class BarPanel: NSPanel {
             return
         }
 
+        // --window <app name or pid> <png>: capture that app's largest window, with its shadow (for README pictures)
+        if let i = CommandLine.arguments.firstIndex(of: "--window"), i + 2 < CommandLine.arguments.count {
+            let name = CommandLine.arguments[i + 1], path = CommandLine.arguments[i + 2]
+            Task.detached {
+                let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                let win = content?.windows.filter { ($0.owningApplication?.applicationName == name || "\($0.owningApplication?.processID ?? 0)" == name) && $0.windowLayer == 0 }
+                    .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+                if let win {
+                    let filter = SCContentFilter(desktopIndependentWindow: win)
+                    let cfg = SCStreamConfiguration()
+                    cfg.ignoreShadowsSingleWindow = false
+                    cfg.width = Int(filter.contentRect.width * CGFloat(filter.pointPixelScale))
+                    cfg.height = Int(filter.contentRect.height * CGFloat(filter.pointPixelScale))
+                    cfg.showsCursor = false
+                    if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
+                        try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                    }
+                }
+                exit(0)
+            }
+            return
+        }
+
         // --snap <png>: draw the bar into a picture and quit (for testing without seeing the screen)
         if let i = CommandLine.arguments.firstIndex(of: "--snap"), i + 1 < CommandLine.arguments.count {
             let path = CommandLine.arguments[i + 1]
