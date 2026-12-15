@@ -241,11 +241,45 @@ func dockBadges() -> [String: String] {
         p.swapAt(i, i + d); pins = p
     }
 
+    // MARK: app commands on right-click (the app's own File-menu "New…" / "Open…" items, like Windows jump lists)
+
+    @Published var commands: [String: [String]] = [:]
+
+    /// shortcut: matches English titles ("New", "Open", "Reopen"); other languages get no commands until this reads menu shortcuts instead.
+    nonisolated static func fileMenuItems(_ pid: pid_t) -> [(title: String, item: AXUIElement)] {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let bar = attr(app, kAXMenuBarAttribute), let tops = attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement], tops.count > 2,
+              let menu = (attr(tops[2], kAXChildrenAttribute) as? [AXUIElement])?.first,   // after the Apple menu and the app's own: File
+              let items = attr(menu, kAXChildrenAttribute) as? [AXUIElement] else { return [] }
+        return items.compactMap { i -> (String, AXUIElement)? in
+            guard let t = attr(i, kAXTitleAttribute) as? String, ["New", "Open", "Reopen"].contains(where: { t.hasPrefix($0) }),
+                  (attr(i, kAXChildrenAttribute) as? [AXUIElement] ?? []).isEmpty else { return nil }   // no submenus
+            return (t, i)
+        }.prefix(10).map { $0 }
+    }
+
+    func loadCommands(_ t: Tile) {
+        guard let app = t.app, AXIsProcessTrusted() else { return }
+        commands[t.id] = Bar.fileMenuItems(app.processIdentifier).map(\.title)
+    }
+
+    func run(_ title: String, in t: Tile) {
+        guard let pid = t.app?.processIdentifier else { return }
+        closePreview()
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        // some apps only enable their menu items once they are in front
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            if let item = Bar.fileMenuItems(pid).first(where: { $0.title == title })?.item { AXUIElementPerformAction(item, kAXPressAction as CFString) }
+        }
+    }
+
     // MARK: previews
 
     func hoverTile(_ t: Tile, _ inside: Bool) {
         hovered = inside ? t.id : (hovered == t.id ? nil : hovered)
         hoverTask?.cancel()
+        if inside { loadCommands(t) }   // ready before a right-click
         guard inside, t.app != nil else { return scheduleClose() }
         let wait = preview == nil ? 450 : 60   // once a preview is open, moving along the bar switches at once
         hoverTask = Task { try? await Task.sleep(for: .milliseconds(wait)); if !Task.isCancelled { await showPreview(t) } }
@@ -339,6 +373,13 @@ struct TileButton: View {
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bar.anchors[t.id] = $0 }
         .help(t.name)
         .contextMenu {
+            if t.app != nil, let cmds = bar.commands[t.id], !cmds.isEmpty {
+                ForEach(cmds, id: \.self) { c in Button(c) { bar.run(c, in: t) } }
+                Divider()
+            } else if t.app == nil {
+                Button("Open") { bar.click(t) }
+                Divider()
+            }
             Button(bar.pins.contains(t.id) ? "Unpin from Sill" : "Pin to Sill") { bar.togglePin(t) }
             if bar.pins.contains(t.id) {
                 Button("Move Left") { bar.movePin(t.id, by: -1) }
@@ -681,7 +722,8 @@ final class BarPanel: NSPanel {
                 print("pinned:", self.bar.pinned.map { "\($0.name)(\($0.windows))" }, "running:", self.bar.running.map { "\($0.name)(\($0.windows))\($0.badge ?? "")" })
                 let t = self.tray
                 let state = "pinned: \(self.bar.pinned.map { "\($0.name)(\($0.windows))" }) running: \(self.bar.running.map { "\($0.name)(\($0.windows))\($0.badge ?? "")" })\nwifi: \(t.wifiOn) \(t.rssi) bt: \(t.btOn) vol: \(t.hasVolume) \(t.volume) muted: \(t.muted) outputs: \(outputs().map(\.name)) batt: \(t.batt.map { "\($0.percent)% charging \($0.charging)" } ?? "none")\n"
-                try? state.write(toFile: path + ".txt", atomically: true, encoding: .utf8)   // launched via `open`, stdout goes nowhere
+                let cmds = (self.bar.pinned + self.bar.running).compactMap { t in t.app.map { "\(t.name): \(Bar.fileMenuItems($0.processIdentifier).map(\.title))" } }.joined(separator: "\n")
+                try? (state + cmds + "\n").write(toFile: path + ".txt", atomically: true, encoding: .utf8)   // launched via `open`, stdout goes nowhere
                 print("wifi:", t.wifiOn, t.rssi, "bt:", t.btOn, "vol:", t.hasVolume, t.volume, "muted:", t.muted, "outputs:", outputs().map(\.name), "batt:", t.batt.map { "\($0.percent)% charging \($0.charging)" } ?? "none")
                 NSApp.terminate(nil)
             }
