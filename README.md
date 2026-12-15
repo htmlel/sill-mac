@@ -12,6 +12,9 @@ a Start panel with search, a system tray and a clock.
   search box. Type to filter, Return opens the first match, Esc closes.
 - **Pinned apps** as icons. Right-click any app to pin or unpin it, move it
   left or right, or quit it.
+- **Right-click an open app** for its own New and Open commands, such as
+  New Window, New Incognito Window or Reopen Closed Tab (read from the
+  app's File menu; English menus only for now).
 - **Open apps** as wide buttons with their name. Apps with more than one
   window show the count and a ▾.
 - **Click** an app to open or switch to it; click the app you're already in
