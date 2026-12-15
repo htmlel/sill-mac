@@ -1,0 +1,690 @@
+// Sill: a Windows-style taskbar along the bottom of the main screen.
+import AppKit
+import SwiftUI
+import ScreenCaptureKit
+import ApplicationServices
+
+// Private but stable (AltTab and others use it): the CGWindowID behind an AX window, to match it with its thumbnail.
+@_silgen_name("_AXUIElementGetWindow") func _AXUIElementGetWindow(_ e: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+enum ClickAction: Equatable { case launch, hide, activate }
+/// Windows taskbar behaviour: click opens, click again on the front app hides it.
+func clickAction(running: Bool, frontmost: Bool, hidden: Bool) -> ClickAction {
+    if !running { return .launch }
+    return frontmost && !hidden ? .hide : .activate
+}
+
+let barHeight: CGFloat = 48
+
+struct Tile: Identifiable {
+    let id: String          // bundle id, or the app's path when it has none
+    let url: URL
+    let name: String
+    let icon: NSImage
+    var app: NSRunningApplication?
+    var windows = 0
+    var badge: String?
+}
+
+struct Win: Identifiable {
+    let id: Int
+    let wid: CGWindowID
+    let title: String
+    let ax: AXUIElement
+    let minimized: Bool
+    var image: CGImage?
+}
+
+func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+}
+
+func axWindows(_ pid: pid_t) -> [AXUIElement] {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)   // a hung app must not freeze the bar
+    let ws = attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    return ws.filter { attr($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole as String }
+}
+
+/// Badge text ("7") per app name, read from the (hidden) Dock's tiles.
+func dockBadges() -> [String: String] {
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return [:] }
+    let d = AXUIElementCreateApplication(dock.processIdentifier)
+    AXUIElementSetMessagingTimeout(d, 0.25)
+    var out: [String: String] = [:]
+    for list in attr(d, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+        for item in attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+            if let t = attr(item, kAXTitleAttribute) as? String, let b = attr(item, "AXStatusLabel") as? String, !b.isEmpty { out[t] = b }
+        }
+    }
+    return out
+}
+
+@MainActor final class Bar: ObservableObject {
+    @Published var pinned: [Tile] = []
+    @Published var running: [Tile] = []
+    @Published var front: pid_t = 0
+    @Published var preview: Tile?
+    @Published var wins: [Win] = []
+    @Published var hovered: String?
+    var anchors: [String: CGRect] = [:]
+    var barPanel: NSPanel!
+    var previewPanel: NSPanel!
+    private var icons: [String: NSImage] = [:]
+    private var hoverTask: Task<Void, Never>?
+    private var inPreview = false
+    /// Finder stays off the bar: Sift is the file browser.
+    let hiddenIDs: Set<String> = ["com.apple.finder", "local.rail"]
+
+    var pins: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "pins") ?? ["local.sift", "com.apple.Safari", "com.apple.Music", "com.apple.MobileSMS"] }
+        set { UserDefaults.standard.set(newValue, forKey: "pins"); refresh() }
+    }
+
+    lazy var allApps: [URL] = {
+        let fm = FileManager.default
+        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+        return dirs.flatMap { d in (try? fm.contentsOfDirectory(atPath: d))?.filter { $0.hasSuffix(".app") }.map { URL(fileURLWithPath: d).appendingPathComponent($0) } ?? [] }
+            .sorted { $0.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveCompare($1.deletingPathExtension().lastPathComponent) == .orderedAscending }
+            .reduce(into: [URL]()) { out, u in if out.last?.lastPathComponent != u.lastPathComponent { out.append(u) } }
+    }()
+
+    // MARK: Start panel (a panel, not an NSMenu: a menu taller than the screen auto-scrolls while the cursor sits on the button)
+
+    @Published var appsOpen = false
+    var appsPanel: NSPanel!
+    private var appsClosedAt = Date.distantPast
+
+    func toggleApps() {
+        // A click on the button first closes the panel (it loses focus), then lands here: don't reopen it
+        if appsOpen || Date().timeIntervalSince(appsClosedAt) < 0.3 { return closeApps() }
+        closePreview()
+        appsOpen = true
+        guard let a = anchors["apps"] else { return }
+        let size = NSSize(width: 340, height: min(620, barPanel.screen.map { $0.visibleFrame.height - 20 } ?? 620))
+        appsPanel.setFrame(NSRect(x: barPanel.frame.minX + a.minX, y: barPanel.frame.maxY + 6, width: size.width, height: size.height), display: true)
+        appsPanel.makeKeyAndOrderFront(nil)
+    }
+
+    func closeApps() {
+        if appsOpen { appsClosedAt = Date() }
+        appsOpen = false
+        appsPanel.orderOut(nil)
+    }
+
+    func launch(_ url: URL) {
+        closeApps()
+        NSWorkspace.shared.openApplication(at: url, configuration: .init())
+    }
+
+    // MARK: keep windows off the bar (Apple's Dock is hidden, so macOS no longer does it)
+
+    /// Shrinks (or, when it won't shrink, lifts) windows whose bottom runs under the bar on the main screen.
+    func fitWindows(onlyFront: Bool) {
+        guard AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,   // never fight a window being dragged
+              let screen = NSScreen.screens.first else { return }
+        let top = barPanel.frame.height   // AX uses top-left coordinates on the main screen
+        let barTop = screen.frame.height - top
+        let apps = onlyFront ? [NSWorkspace.shared.frontmostApplication].compactMap { $0 }
+                             : NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        for app in apps where !hiddenIDs.contains(app.bundleIdentifier ?? "") || app.bundleIdentifier == "com.apple.finder" {
+            for w in axWindows(app.processIdentifier) {
+                guard let f = frame(of: w), attr(w, "AXFullScreen") as? Bool != true,
+                      f.minX < screen.frame.width, f.maxX > 0,   // on the main screen
+                      f.minY < barTop, f.maxY > barTop + 1 else { continue }
+                setSize(w, CGSize(width: f.width, height: barTop - f.minY))
+                if let g = frame(of: w), g.maxY > barTop + 1 {   // has a minimum height: move it up instead
+                    setPosition(w, CGPoint(x: g.minX, y: max(screen.frame.height - screen.visibleFrame.maxY, barTop - g.height)))
+                }
+            }
+        }
+    }
+
+    private func frame(of w: AXUIElement) -> CGRect? {
+        guard let pv = attr(w, kAXPositionAttribute), let sv = attr(w, kAXSizeAttribute) else { return nil }
+        var p = CGPoint.zero, sz = CGSize.zero
+        AXValueGetValue(pv as! AXValue, .cgPoint, &p); AXValueGetValue(sv as! AXValue, .cgSize, &sz)
+        return CGRect(origin: p, size: sz)
+    }
+    private func setSize(_ w: AXUIElement, _ v: CGSize) {
+        var v = v
+        if let a = AXValueCreate(.cgSize, &v) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, a) }
+    }
+    private func setPosition(_ w: AXUIElement, _ v: CGPoint) {
+        var v = v
+        if let a = AXValueCreate(.cgPoint, &v) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, a) }
+    }
+
+    // MARK: Trash
+
+    @Published var trashFull = false
+    let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+
+    func refreshTrash() {
+        // ~/.Trash can't be listed without Full Disk Access, but its size can be read: APFS gives a folder
+        // 64 bytes + 32 per entry, so more than 96 (room for .DS_Store) means something is in it.
+        // shortcut: relies on APFS folder sizes; on another file system it may always look full or empty.
+        let size = (try? FileManager.default.attributesOfItem(atPath: trashURL.path)[.size] as? Int) ?? 0
+        let full = size > 96
+        if full != trashFull { trashFull = full }
+    }
+
+    func openTrash() {
+        closePreview()
+        if let sift = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "local.sift") {
+            NSWorkspace.shared.open([trashURL], withApplicationAt: sift, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(trashURL)
+        }
+    }
+
+    func emptyTrash() {
+        NSApp.activate()
+        let a = NSAlert()
+        a.messageText = "Empty the Trash?"
+        a.informativeText = "Everything in the Trash is deleted for good. This can't be undone."
+        a.addButton(withTitle: "Empty Trash"); a.addButton(withTitle: "Cancel")
+        a.buttons[0].hasDestructiveAction = true
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        // Finder empties it the same way the Dock does (locked and in-use items included)
+        var err: NSDictionary?
+        NSAppleScript(source: "tell application \"Finder\" to empty trash")?.executeAndReturnError(&err)
+        if let err { NSLog("Sill: empty trash failed: \(err)") }
+        refreshTrash()
+    }
+
+    func icon(_ id: String, _ url: URL) -> NSImage {
+        if let i = icons[id] { return i }
+        let i = NSWorkspace.shared.icon(forFile: url.path); icons[id] = i; return i
+    }
+
+    func refresh() {
+        let trusted = AXIsProcessTrusted()
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !hiddenIDs.contains($0.bundleIdentifier ?? "") }
+        let badges = trusted ? dockBadges() : [:]
+        func id(_ a: NSRunningApplication) -> String { a.bundleIdentifier ?? a.bundleURL?.path ?? "\(a.processIdentifier)" }
+        func tile(_ id: String, _ url: URL, _ app: NSRunningApplication?) -> Tile {
+            let name = app?.localizedName ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            return Tile(id: id, url: url, name: name, icon: icon(id, url), app: app,
+                        windows: app.map { trusted ? axWindows($0.processIdentifier).count : 0 } ?? 0, badge: badges[name])
+        }
+        let pins = self.pins
+        pinned = pins.compactMap { p in
+            let app = apps.first { id($0) == p }
+            guard let url = app?.bundleURL ?? (p.hasPrefix("/") ? URL(fileURLWithPath: p) : NSWorkspace.shared.urlForApplication(withBundleIdentifier: p)) else { return nil }
+            return tile(p, url, app)
+        }
+        running = apps.filter { !pins.contains(id($0)) }.compactMap { a in a.bundleURL.map { tile(id(a), $0, a) } }
+        front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        refreshTrash()
+    }
+
+    func click(_ t: Tile) {
+        closePreview()
+        switch clickAction(running: t.app != nil, frontmost: t.app?.processIdentifier == front, hidden: t.app?.isHidden ?? false) {
+        case .hide: t.app?.hide()
+        // openApplication on a running app activates it and sends "reopen", like a Dock click (brings back a window if none)
+        case .launch, .activate: NSWorkspace.shared.openApplication(at: t.url, configuration: .init())
+        }
+    }
+
+    func togglePin(_ t: Tile) {
+        var p = pins
+        if let i = p.firstIndex(of: t.id) { p.remove(at: i) } else { p.append(t.id) }
+        pins = p
+    }
+
+    func movePin(_ id: String, by d: Int) {
+        var p = pins
+        guard let i = p.firstIndex(of: id), p.indices.contains(i + d) else { return }
+        p.swapAt(i, i + d); pins = p
+    }
+
+    // MARK: previews
+
+    func hoverTile(_ t: Tile, _ inside: Bool) {
+        hovered = inside ? t.id : (hovered == t.id ? nil : hovered)
+        hoverTask?.cancel()
+        guard inside, t.app != nil else { return scheduleClose() }
+        let wait = preview == nil ? 450 : 60   // once a preview is open, moving along the bar switches at once
+        hoverTask = Task { try? await Task.sleep(for: .milliseconds(wait)); if !Task.isCancelled { await showPreview(t) } }
+    }
+
+    func hoverPreview(_ inside: Bool) {
+        inPreview = inside
+        if inside { hoverTask?.cancel() } else { scheduleClose() }
+    }
+
+    private func scheduleClose() {
+        hoverTask = Task { try? await Task.sleep(for: .milliseconds(300)); if !Task.isCancelled && !inPreview { closePreview() } }
+    }
+
+    func closePreview() { hoverTask?.cancel(); preview = nil; wins = []; previewPanel.orderOut(nil) }
+
+    func showPreview(_ t: Tile) async {
+        guard let app = t.app, AXIsProcessTrusted() else { return }
+        let found = axWindows(app.processIdentifier).enumerated().map { i, w -> Win in
+            var wid: CGWindowID = 0
+            _ = _AXUIElementGetWindow(w, &wid)
+            return Win(id: i, wid: wid, title: attr(w, kAXTitleAttribute) as? String ?? t.name, ax: w,
+                       minimized: attr(w, kAXMinimizedAttribute) as? Bool ?? false)
+        }
+        guard !found.isEmpty else { return closePreview() }
+        preview = t; wins = found
+        placePreview(over: t.id)
+        guard CGPreflightScreenCaptureAccess(),
+              let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+        for w in found {
+            guard let sw = content.windows.first(where: { $0.windowID == w.wid }), sw.frame.width > 0 else { continue }
+            let cfg = SCStreamConfiguration()
+            cfg.width = 480; cfg.height = max(1, Int(480 * sw.frame.height / sw.frame.width))
+            cfg.showsCursor = false
+            let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: sw), configuration: cfg)
+            guard preview?.id == t.id, let i = wins.firstIndex(where: { $0.wid == w.wid }) else { return }
+            wins[i].image = img
+        }
+    }
+
+    func placePreview(over id: String) {
+        guard let view = previewPanel.contentView, let a = anchors[id] else { return }
+        view.layoutSubtreeIfNeeded()
+        let size = view.fittingSize
+        let screen = barPanel.frame
+        let x = min(max(screen.minX + a.midX - size.width / 2, screen.minX + 8), screen.maxX - size.width - 8)
+        previewPanel.setFrame(NSRect(x: x, y: screen.maxY + 6, width: size.width, height: size.height), display: true)
+        previewPanel.orderFrontRegardless()
+    }
+
+    func raise(_ w: Win) {
+        guard let app = preview?.app else { return }
+        AXUIElementSetAttributeValue(w.ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXUIElementPerformAction(w.ax, kAXRaiseAction as CFString)
+        // AX "frontmost" works from a background app; NSRunningApplication.activate is refused since macOS 14
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        closePreview()
+    }
+}
+
+// MARK: views
+
+struct TileButton: View {
+    @ObservedObject var bar: Bar
+    let t: Tile
+    let wide: Bool
+
+    var body: some View {
+        let active = t.app != nil && t.app?.processIdentifier == bar.front && !(t.app?.isHidden ?? false)
+        let fill: Double = active ? 0.28 : bar.hovered == t.id ? 0.18 : t.app != nil ? 0.09 : 0
+        HStack(spacing: 8) {
+            Image(nsImage: t.icon).resizable().frame(width: 26, height: 26)
+                .overlay(alignment: .topTrailing) { if !wide, let b = t.badge { Badge(text: b).offset(x: 6, y: -6) } }
+            if wide {
+                Text(t.windows > 1 ? "\(t.windows)  \(t.name)" : t.name).font(.system(size: 14)).lineLimit(1)
+                Spacer(minLength: 0)
+                if let b = t.badge { Badge(text: b) }
+                if t.windows > 1 {
+                    Button { Task { await bar.showPreview(t) } } label: { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)) }
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, wide ? 10 : 7)
+        .frame(minWidth: wide ? 60 : nil, maxWidth: wide ? 220 : nil, minHeight: 38, maxHeight: 38)
+        .background(Color.white.opacity(fill), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .bottom) { if t.app != nil && !wide { Capsule().fill(.white.opacity(0.7)).frame(width: 6, height: 3).offset(y: -1) } }
+        .contentShape(Rectangle())
+        .onTapGesture { bar.click(t) }
+        .onHover { bar.hoverTile(t, $0) }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bar.anchors[t.id] = $0 }
+        .help(t.name)
+        .contextMenu {
+            Button(bar.pins.contains(t.id) ? "Unpin from Sill" : "Pin to Sill") { bar.togglePin(t) }
+            if bar.pins.contains(t.id) {
+                Button("Move Left") { bar.movePin(t.id, by: -1) }
+                Button("Move Right") { bar.movePin(t.id, by: 1) }
+            }
+            if let app = t.app {
+                Divider()
+                Button("Quit") { app.terminate() }
+            }
+        }
+    }
+}
+
+struct Badge: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+            .background(Color.red, in: Capsule())
+    }
+}
+
+/// The apps menu at the left, lit up on hover like the app buttons.
+struct AppsButton: View {
+    @ObservedObject var bar: Bar
+    @State private var hover = false
+    var body: some View {
+        Image(systemName: "square.grid.2x2.fill").font(.system(size: 18))
+            .frame(width: 42, height: 38)
+            .background(Color.white.opacity(bar.appsOpen ? 0.28 : hover ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+            .onTapGesture { bar.toggleApps() }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bar.anchors["apps"] = $0 }
+            .help("Apps")
+    }
+}
+
+/// Windows-style Start panel: search box, then every app; Return opens the first match, Esc closes.
+struct AppsPanelView: View {
+    @ObservedObject var bar: Bar
+    @State private var query = ""
+    @State private var hovered: URL?
+    @FocusState private var focused: Bool
+
+    var matches: [URL] {
+        query.isEmpty ? bar.allApps : bar.allApps.filter { $0.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TextField("Search apps", text: $query)
+                .textFieldStyle(.plain).font(.system(size: 15))
+                .padding(10).background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                .focused($focused)
+                .onSubmit { if let u = matches.first { bar.launch(u) } }
+                .onExitCommand { bar.closeApps() }
+                .padding(12)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(matches, id: \.self) { url in
+                        HStack(spacing: 10) {
+                            Image(nsImage: bar.icon(url.path, url)).resizable().frame(width: 24, height: 24)
+                            Text(url.deletingPathExtension().lastPathComponent).font(.system(size: 13)).lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.white.opacity(hovered == url ? 0.15 : 0), in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                        .onHover { hovered = $0 ? url : (hovered == url ? nil : hovered) }
+                        .onTapGesture { bar.launch(url) }
+                    }
+                }.padding(.horizontal, 6)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button { NSApp.terminate(nil) } label: { Label("Quit Sill", systemImage: "power") }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }.padding(10)
+        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+        .environment(\.colorScheme, .dark)
+        .onChange(of: bar.appsOpen) { if bar.appsOpen { query = ""; focused = true } }
+    }
+}
+
+/// Trash at the end of the pins: click opens it in Sift, drop files to trash them, right-click to empty.
+struct TrashButton: View {
+    @ObservedObject var bar: Bar
+    @State private var hover = false
+    @State private var targeted = false
+    var body: some View {
+        Image(nsImage: NSImage(named: bar.trashFull ? NSImage.trashFullName : NSImage.trashEmptyName)!)
+            .resizable().frame(width: 26, height: 26)
+            .padding(.horizontal, 7)
+            .frame(minHeight: 38, maxHeight: 38)
+            .background(Color.white.opacity(targeted ? 0.28 : hover ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+            .onTapGesture { bar.openTrash() }
+            .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
+                for p in providers {
+                    _ = p.loadObject(ofClass: URL.self) { url, _ in
+                        guard let url else { return }
+                        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                        DispatchQueue.main.async { bar.refreshTrash() }
+                    }
+                }
+                return true
+            }
+            .help("Trash")
+            .contextMenu {
+                Button("Open") { bar.openTrash() }
+                Button("Empty Trash…") { bar.emptyTrash() }
+            }
+    }
+}
+
+struct BarView: View {
+    @ObservedObject var bar: Bar
+    let tray: Tray
+    var body: some View {
+        HStack(spacing: 6) {
+            AppsButton(bar: bar)
+            ForEach(bar.pinned) { TileButton(bar: bar, t: $0, wide: false) }
+            TrashButton(bar: bar)
+            if !bar.running.isEmpty { Rectangle().fill(.white.opacity(0.2)).frame(width: 1, height: 26).padding(.horizontal, 4) }
+            ForEach(bar.running) { TileButton(bar: bar, t: $0, wide: true) }
+            Spacer(minLength: 0)
+            TrayIcons(tray: tray)
+            TimelineView(.everyMinute) { ctx in
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(ctx.date, format: .dateTime.hour().minute())
+                    Text(ctx.date, format: .dateTime.month(.defaultDigits).day().year()).foregroundStyle(.secondary)
+                }.font(.system(size: 12)).padding(.horizontal, 10)
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())   // so the empty part of the bar takes the right-click too
+        .contextMenu {   // Windows' taskbar menu; buttons with their own menu keep theirs
+            Button("Activity Monitor") {
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"), configuration: .init())
+            }
+            Divider()
+            Button("Quit Sill") { NSApp.terminate(nil) }
+        }
+        .background(.ultraThinMaterial)
+        .background(Color.black.opacity(0.35))
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+struct PreviewView: View {
+    @ObservedObject var bar: Bar
+    var body: some View {
+        if let t = bar.preview {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) { Image(nsImage: t.icon).resizable().frame(width: 20, height: 20); Text(t.name).font(.headline) }
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(bar.wins) { w in
+                        VStack(spacing: 6) {
+                            Group {
+                                if let img = w.image { Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit) }
+                                else { Image(nsImage: t.icon).resizable().frame(width: 64, height: 64).opacity(w.minimized ? 0.5 : 1) }
+                            }.frame(width: 200, height: 130)
+                            Text(w.title.isEmpty ? t.name : w.title).font(.system(size: 12)).lineLimit(1).frame(maxWidth: 200)
+                        }
+                        .padding(6).background(Color.white.opacity(0.001)).contentShape(Rectangle())
+                        .onTapGesture { bar.raise(w) }
+                    }
+                }
+            }
+            .padding(16)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+            .environment(\.colorScheme, .dark)
+            .onHover { bar.hoverPreview($0) }
+            .onChange(of: bar.wins.count) { if let t = bar.preview { bar.placePreview(over: t.id) } }
+        }
+    }
+}
+
+final class BarPanel: NSPanel {
+    var keyable = false
+    override var canBecomeKey: Bool { keyable }   // only the tray panel takes keys (for its slider); it still doesn't activate Sill
+}
+
+@MainActor func makePanel<V: View>(_ view: V, keyable: Bool = false) -> NSPanel {
+    let p = BarPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)   // above Apple's Dock, which sits underneath to keep windows clear of the bar
+    p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+    p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
+    p.keyable = keyable
+    p.acceptsMouseMovedEvents = true
+    p.contentView = NSHostingView(rootView: view)
+    return p
+}
+
+@main @MainActor final class App: NSObject, NSApplicationDelegate {
+    let bar = Bar()
+    let tray = Tray()
+    var timer: Timer?
+    var fitTimer: Timer?
+
+    static func main() {
+        let args = CommandLine.arguments
+        if args.contains("--selftest") {
+            precondition(clickAction(running: false, frontmost: false, hidden: false) == .launch)
+            precondition(clickAction(running: true, frontmost: true, hidden: false) == .hide)
+            precondition(clickAction(running: true, frontmost: true, hidden: true) == .activate)
+            precondition(clickAction(running: true, frontmost: false, hidden: false) == .activate)
+            precondition(wifiLevel(rssi: -50) == 1 && wifiLevel(rssi: -100) == 0.1 && wifiLevel(rssi: -70) == 0.5)
+            print("selftest ok"); return
+        }
+        let app = NSApplication.shared
+        let d = App(); app.delegate = d
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        bar.barPanel = makePanel(BarView(bar: bar, tray: tray))
+        bar.previewPanel = makePanel(PreviewView(bar: bar))
+        tray.panel = makePanel(TrayPanelView(tray: tray), keyable: true)
+        bar.appsPanel = makePanel(AppsPanelView(bar: bar), keyable: true)
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: bar.appsPanel, queue: .main) { [bar] _ in
+            MainActor.assumeIsolated { bar.closeApps() }
+        }
+        tray.barFrame = { [bar] in bar.barPanel.frame }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: tray.panel, queue: .main) { [tray] _ in
+            MainActor.assumeIsolated { tray.close() }
+        }
+        place()
+        bar.refresh()
+        tray.refresh()
+        bar.barPanel.orderFrontRegardless()
+
+        // --menubar <txt>: list menu bar icons (name, x) for testing what Tuck hides
+        if let i = CommandLine.arguments.firstIndex(of: "--menubar"), i + 1 < CommandLine.arguments.count {
+            var lines: [String] = []
+            for app in NSWorkspace.shared.runningApplications {
+                let e = AXUIElementCreateApplication(app.processIdentifier)
+                AXUIElementSetMessagingTimeout(e, 0.25)
+                guard let bar = attr(e, kAXExtrasMenuBarAttribute) else { continue }
+                for item in attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                    var p = CGPoint.zero
+                    if let v = attr(item, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+                    let name = [kAXDescriptionAttribute, kAXTitleAttribute, kAXIdentifierAttribute].compactMap { attr(item, $0) as? String }.first { !$0.isEmpty } ?? "?"
+                    lines.append("\(Int(p.x))\t\(app.localizedName ?? "?")\t\(name)")
+                }
+            }
+            try? lines.joined(separator: "\n").write(toFile: CommandLine.arguments[i + 1], atomically: true, encoding: .utf8)
+            NSApp.terminate(nil); return
+        }
+
+        // --shot <png>: capture the menu bar's right half with Sill's Screen Recording grant (for testing icon sizes)
+        if let i = CommandLine.arguments.firstIndex(of: "--shot"), i + 1 < CommandLine.arguments.count, let screen = NSScreen.screens.first {
+            let path = CommandLine.arguments[i + 1], f = screen.frame
+            Task {
+                let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: f.width / 2, y: 0, width: f.width / 2, height: 34))
+                if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        // --appsmenu <png>: open the Start panel, capture the bottom-left of the screen, close it (testing)
+        if let i = CommandLine.arguments.firstIndex(of: "--appsmenu"), i + 1 < CommandLine.arguments.count, let screen = NSScreen.screens.first {
+            let path = CommandLine.arguments[i + 1], f = screen.frame
+            Task.detached {
+                try? await Task.sleep(for: .seconds(1.5))
+                let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: 0, y: f.height - 700, width: 500, height: 700))
+                if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
+                exit(0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.bar.toggleApps() }
+            return
+        }
+
+        // --hovertest <png> [right]: park the cursor over the bar's middle (where the Dock sits underneath), optionally
+        // right-click, capture the bottom of the screen, put the cursor back (testing whether the Dock reacts through Sill)
+        if let i = CommandLine.arguments.firstIndex(of: "--hovertest"), i + 1 < CommandLine.arguments.count, let screen = NSScreen.screens.first {
+            let path = CommandLine.arguments[i + 1], f = screen.frame, right = CommandLine.arguments.contains("right")
+            let old = CGEvent(source: nil)?.location ?? .zero
+            let spot = CGPoint(x: f.midX, y: f.height - 20)   // CG coordinates: y from the top
+            CGWarpMouseCursorPosition(spot)
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: spot, mouseButton: .left)?.post(tap: .cghidEventTap)
+            if right {
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: spot, mouseButton: .right)?.post(tap: .cghidEventTap)
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: spot, mouseButton: .right)?.post(tap: .cghidEventTap)
+            }
+            Task.detached {
+                try? await Task.sleep(for: .seconds(1.5))
+                let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: f.midX - 500, y: f.height - 260, width: 1000, height: 260))
+                if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
+                if right { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true)?.post(tap: .cghidEventTap); CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: false)?.post(tap: .cghidEventTap) }   // Esc closes the menu
+                CGWarpMouseCursorPosition(old)
+                exit(0)
+            }
+            return
+        }
+
+        // --snap <png>: draw the bar into a picture and quit (for testing without seeing the screen)
+        if let i = CommandLine.arguments.firstIndex(of: "--snap"), i + 1 < CommandLine.arguments.count {
+            let path = CommandLine.arguments[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let v = self.bar.barPanel.contentView!
+                if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                    v.cacheDisplay(in: v.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                }
+                print("pinned:", self.bar.pinned.map { "\($0.name)(\($0.windows))" }, "running:", self.bar.running.map { "\($0.name)(\($0.windows))\($0.badge ?? "")" })
+                let t = self.tray
+                let state = "pinned: \(self.bar.pinned.map { "\($0.name)(\($0.windows))" }) running: \(self.bar.running.map { "\($0.name)(\($0.windows))\($0.badge ?? "")" })\nwifi: \(t.wifiOn) \(t.rssi) bt: \(t.btOn) vol: \(t.hasVolume) \(t.volume) muted: \(t.muted) outputs: \(outputs().map(\.name)) batt: \(t.batt.map { "\($0.percent)% charging \($0.charging)" } ?? "none")\n"
+                try? state.write(toFile: path + ".txt", atomically: true, encoding: .utf8)   // launched via `open`, stdout goes nowhere
+                print("wifi:", t.wifiOn, t.rssi, "bt:", t.btOn, "vol:", t.hasVolume, t.volume, "muted:", t.muted, "outputs:", outputs().map(\.name), "batt:", t.batt.map { "\($0.percent)% charging \($0.charging)" } ?? "none")
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        // Ask once for what previews, window counts and badges need; the bar works without them
+        if !AXIsProcessTrusted() { AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) }
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [bar] _ in MainActor.assumeIsolated { bar.refresh() } }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.place() }
+        }
+        // Window counts and badges have no notification; poll them
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [bar, tray] _ in MainActor.assumeIsolated { bar.refresh(); tray.refresh(); bar.fitWindows(onlyFront: false) } }
+        // The front app's windows are the ones being opened, zoomed and moved: check those often
+        fitTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [bar] _ in MainActor.assumeIsolated { bar.fitWindows(onlyFront: true) } }
+    }
+
+    func place() {
+        guard let s = NSScreen.screens.first else { return }   // the screen with the menu bar
+        // Cover exactly the strip the Dock reserves (windows stop there); fall back to our own height when the Dock hides
+        let strip = s.visibleFrame.minY - s.frame.minY
+        bar.barPanel.setFrame(NSRect(x: s.frame.minX, y: s.frame.minY, width: s.frame.width, height: strip > 30 ? strip : barHeight), display: true)
+    }
+}
