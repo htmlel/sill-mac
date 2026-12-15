@@ -646,6 +646,9 @@ final class BarPanel: NSPanel {
         // --snap <png>: draw the bar into a picture and quit (for testing without seeing the screen)
         if let i = CommandLine.arguments.firstIndex(of: "--snap"), i + 1 < CommandLine.arguments.count {
             let path = CommandLine.arguments[i + 1]
+            // --only <bundle ids, comma separated>: show just these open apps (for README pictures)
+            let only = CommandLine.arguments.firstIndex(of: "--only").map { CommandLine.arguments[$0 + 1].split(separator: ",").map(String.init) }
+            if let only { timer?.invalidate(); bar.running = bar.running.filter { only.contains($0.id) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 let v = self.bar.barPanel.contentView!
                 if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
