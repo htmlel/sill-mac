@@ -10,8 +10,8 @@ a Start panel with search, a system tray and a clock.
 
 - **Start panel** (grid button at the left): every app on the Mac with a
   search box. Type to filter, Return opens the first match, Esc closes.
-- **Pinned apps** as icons. Right-click any app to pin or unpin it, move it
-  left or right, or quit it.
+- **Pinned apps** as icons. Drag a pin onto another to reorder them, or
+  right-click any app to pin or unpin it, move it left or right, or quit it.
 - **Right-click an open app** for its own New and Open commands, such as
   New Window, New Incognito Window or Reopen Closed Tab (read from the
   app's File menu; English menus only for now).
