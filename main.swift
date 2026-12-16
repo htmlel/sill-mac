@@ -77,8 +77,11 @@ func dockBadges() -> [String: String] {
     /// Finder stays off the bar: Sift is the file browser.
     let hiddenIDs: Set<String> = ["com.apple.finder", "local.rail"]
 
+    /// `--snap … --pins a,b`: pins for a README picture, never saved
+    var pinOverride: [String]?
+
     var pins: [String] {
-        get { UserDefaults.standard.stringArray(forKey: "pins") ?? ["local.sift", "com.apple.Safari", "com.apple.Music", "com.apple.MobileSMS"] }
+        get { pinOverride ?? UserDefaults.standard.stringArray(forKey: "pins") ?? ["local.sift", "com.apple.Safari", "com.apple.Music", "com.apple.MobileSMS"] }
         set { UserDefaults.standard.set(newValue, forKey: "pins"); refresh() }
     }
 
@@ -782,6 +785,7 @@ final class BarPanel: NSPanel {
             let path = CommandLine.arguments[i + 1]
             // --only <bundle ids, comma separated>: show just these open apps (for README pictures)
             let only = CommandLine.arguments.firstIndex(of: "--only").map { CommandLine.arguments[$0 + 1].split(separator: ",").map(String.init) }
+            if let i = CommandLine.arguments.firstIndex(of: "--pins") { bar.pinOverride = CommandLine.arguments[i + 1].split(separator: ",").map(String.init); bar.refresh() }
             if let only { timer?.invalidate(); bar.running = bar.running.filter { only.contains($0.id) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 let v = self.bar.barPanel.contentView!
