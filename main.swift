@@ -235,6 +235,16 @@ func dockBadges() -> [String: String] {
         pins = p
     }
 
+    /// The pin being dragged, so the others can make room as it passes over them.
+    var dragging: String?
+
+    func movePin(_ id: String, onto target: String) {
+        var p = pins
+        guard id != target, let from = p.firstIndex(of: id), let to = p.firstIndex(of: target) else { return }
+        p.move(fromOffsets: [from], toOffset: to > from ? to + 1 : to)
+        pins = p
+    }
+
     func movePin(_ id: String, by d: Int) {
         var p = pins
         guard let i = p.firstIndex(of: id), p.indices.contains(i + d) else { return }
@@ -369,6 +379,7 @@ struct TileButton: View {
         .overlay(alignment: .bottom) { if t.app != nil && !wide { Capsule().fill(.white.opacity(0.7)).frame(width: 6, height: 3).offset(y: -1) } }
         .contentShape(Rectangle())
         .onTapGesture { bar.click(t) }
+        .modifier(PinDrag(bar: bar, id: t.id, on: !wide && bar.pins.contains(t.id)))
         .onHover { bar.hoverTile(t, $0) }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bar.anchors[t.id] = $0 }
         .help(t.name)
@@ -391,6 +402,28 @@ struct TileButton: View {
             }
         }
     }
+}
+
+/// Drag a pinned icon along the pins to reorder them (a plain text payload: no files are involved).
+struct PinDrag: ViewModifier {
+    let bar: Bar, id: String, on: Bool
+    func body(content: Content) -> some View {
+        if on {
+            content
+                .onDrag { bar.closePreview(); bar.dragging = id; return NSItemProvider(object: id as NSString) }
+                .onDrop(of: [.text], delegate: PinDrop(bar: bar, target: id))
+        } else { content }
+    }
+}
+
+struct PinDrop: DropDelegate {
+    let bar: Bar, target: String
+    func dropEntered(info: DropInfo) {
+        guard let d = bar.dragging, d != target else { return }
+        withAnimation(.easeOut(duration: 0.15)) { bar.movePin(d, onto: target) }
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool { bar.dragging = nil; return true }
 }
 
 struct Badge: View {
@@ -593,6 +626,9 @@ final class BarPanel: NSPanel {
             precondition(clickAction(running: true, frontmost: true, hidden: false) == .hide)
             precondition(clickAction(running: true, frontmost: true, hidden: true) == .activate)
             precondition(clickAction(running: true, frontmost: false, hidden: false) == .activate)
+            var order = ["a", "b", "c", "d"]   // movePin's index rule, dragging right then left
+            order.move(fromOffsets: [0], toOffset: 2 + 1); precondition(order == ["b", "c", "a", "d"])
+            order.move(fromOffsets: [2], toOffset: 0); precondition(order == ["a", "b", "c", "d"])
             precondition(wifiLevel(rssi: -50) == 1 && wifiLevel(rssi: -100) == 0.1 && wifiLevel(rssi: -70) == 0.5)
             print("selftest ok"); return
         }
@@ -703,6 +739,36 @@ final class BarPanel: NSPanel {
                     }
                 }
                 exit(0)
+            }
+            return
+        }
+
+        // --dragtest <txt>: drag the first pin onto the third with real mouse events, write the order before and after, restore it
+        if let i = CommandLine.arguments.firstIndex(of: "--dragtest"), i + 1 < CommandLine.arguments.count, let screen = NSScreen.screens.first {
+            let path = CommandLine.arguments[i + 1], before = bar.pins, panel = bar.barPanel.frame, h = screen.frame.height
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let ids = self.bar.pinned.map(\.id)
+                guard ids.count >= 3, let a = self.bar.anchors[ids[0]], let b = self.bar.anchors[ids[2]] else { exit(1) }
+                func pt(_ r: CGRect) -> CGPoint { CGPoint(x: panel.minX + r.midX, y: h - panel.maxY + r.midY) }   // CG: y from the top
+                let from = pt(a), to = pt(b), old = CGEvent(source: nil)?.location ?? .zero
+                Task.detached {
+                    func post(_ t: CGEventType, _ p: CGPoint) { CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap) }
+                    post(.mouseMoved, from); try? await Task.sleep(for: .milliseconds(200))
+                    post(.leftMouseDown, from); try? await Task.sleep(for: .milliseconds(150))
+                    for k in 1...20 {
+                        post(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * CGFloat(k) / 20, y: from.y))
+                        try? await Task.sleep(for: .milliseconds(30))
+                    }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    post(.leftMouseUp, to); try? await Task.sleep(for: .milliseconds(500))
+                    CGWarpMouseCursorPosition(old)
+                    await MainActor.run {
+                        let after = self.bar.pins
+                        try? "before \(before)\nafter  \(after)\n".write(toFile: path, atomically: true, encoding: .utf8)
+                        UserDefaults.standard.set(before, forKey: "pins")
+                        exit(0)
+                    }
+                }
             }
             return
         }
