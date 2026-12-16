@@ -411,6 +411,7 @@ struct PinDrag: ViewModifier {
         if on {
             content
                 .onDrag { bar.closePreview(); bar.dragging = id; return NSItemProvider(object: id as NSString) }
+                    preview: { Color.clear.frame(width: 1, height: 1) }   // no floating copy: the icons themselves slide into place
                 .onDrop(of: [.text], delegate: PinDrop(bar: bar, target: id))
         } else { content }
     }
@@ -758,6 +759,9 @@ final class BarPanel: NSPanel {
                     for k in 1...20 {
                         post(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * CGFloat(k) / 20, y: from.y))
                         try? await Task.sleep(for: .milliseconds(30))
+                        if k == 12, let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: from.x - 100, y: from.y - 160, width: 400, height: 200)) {
+                            try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".png"))
+                        }
                     }
                     try? await Task.sleep(for: .milliseconds(300))
                     post(.leftMouseUp, to); try? await Task.sleep(for: .milliseconds(500))
