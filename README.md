@@ -31,6 +31,8 @@ a Start panel with search, a system tray and a clock.
 - **Right-click the empty bar** for Activity Monitor.
 - **Keeps windows clear of the bar:** a window that runs under it is
   shortened (or moved up if it can't shrink).
+- **Out of the way in fullscreen:** the bar doesn't show over fullscreen apps
+  and videos.
 
 Finder isn't shown on the bar.
 
