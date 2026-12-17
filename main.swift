@@ -609,7 +609,7 @@ final class BarPanel: NSPanel {
 @MainActor func makePanel<V: View>(_ view: V, keyable: Bool = false) -> NSPanel {
     let p = BarPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)   // above Apple's Dock, which sits underneath to keep windows clear of the bar
-    p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+    p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]   // None: just leaving out fullScreenAuxiliary still shows the bar over fullscreen apps
     p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
     p.keyable = keyable
     p.acceptsMouseMovedEvents = true
