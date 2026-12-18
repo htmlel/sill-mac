@@ -140,10 +140,11 @@ func subfolders(_ d: String) -> [String] {
 
     /// Shrinks (or, when it won't shrink, lifts) windows whose bottom runs under the bar on the main screen.
     func fitWindows(onlyFront: Bool) {
-        guard AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,   // never fight a window being dragged
-              let screen = NSScreen.screens.first else { return }
+        guard let screen = NSScreen.screens.first else { return }
         let top = barPanel.frame.height   // AX uses top-left coordinates on the main screen
         let barTop = screen.frame.height - top
+        (ResizeStop.barTop, ResizeStop.width) = (barPanel.isVisible ? barTop : .infinity, screen.frame.width)
+        guard AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0 else { return }   // never fight a window being dragged
         let apps = onlyFront ? [NSWorkspace.shared.frontmostApplication].compactMap { $0 }
                              : NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         for app in apps where !hiddenIDs.contains(app.bundleIdentifier ?? "") || app.bundleIdentifier == "com.apple.finder" {
@@ -472,6 +473,57 @@ struct AppsButton: View {
     }
 }
 
+/// macOS lets a window grow under the bar while its bottom edge is dragged (fitWindows only tidies up afterwards).
+/// This holds the pointer at the bar's top for the length of such a drag, so the edge stops there.
+enum ResizeStop {
+    nonisolated(unsafe) static var barTop = CGFloat.infinity, width = CGFloat.infinity   // the bar's top and the main screen's width, kept current by fitWindows
+    nonisolated(unsafe) static var limit: CGFloat?   // the lowest the pointer may go in the drag that is on; nil when it is not a bottom-edge resize
+    nonisolated(unsafe) static var tap: CFMachPort?
+
+    /// The lowest the pointer may go in a drag that starts at `point` (top-left coordinates): only for a drag that starts on the bottom edge
+    /// or a bottom corner of the frontmost window there, and only when that window is still above the bar.
+    static func limit(for point: CGPoint, windows: [CGRect], barTop: CGFloat, width: CGFloat) -> CGFloat? {
+        guard point.x >= 0, point.x < width,   // the bar is on the main screen
+              let w = windows.first(where: { $0.insetBy(dx: -6, dy: -6).contains(point) }),
+              abs(point.y - w.maxY) <= 6, w.maxY <= barTop + 1 else { return nil }
+        return barTop - (w.maxY - point.y)
+    }
+
+    /// Other apps' windows, front to back.
+    static func windows() -> [CGRect] {
+        let me = getpid()
+        let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return all.filter { $0[kCGWindowLayer as String] as? Int == 0 && $0[kCGWindowOwnerPID as String] as? Int32 != me }
+            .compactMap { ($0[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } }
+    }
+
+    static func start() {
+        let mask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue | 1 << CGEventType.leftMouseDragged.rawValue | 1 << CGEventType.leftMouseUp.rawValue)
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
+            switch type {
+            case .leftMouseDown: ResizeStop.limit = ResizeStop.limit(for: event.location, windows: ResizeStop.windows(), barTop: ResizeStop.barTop, width: ResizeStop.width)
+            case .leftMouseDragged:
+                if let limit = ResizeStop.limit, event.location.y > limit {
+                    let held = CGPoint(x: event.location.x, y: limit)
+                    CGWarpMouseCursorPosition(held)
+                    CGAssociateMouseAndMouseCursorPosition(1)   // without this the pointer freezes for a moment after being put back
+                    event.location = held
+                }
+            case .leftMouseUp: ResizeStop.limit = nil
+            case .tapDisabledByTimeout, .tapDisabledByUserInput: if let tap = ResizeStop.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            default: break
+            }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: nil)
+        guard let tap else { return }   // no Accessibility permission: windows are still tidied after the drag
+        // Its own thread: every click and drag on the Mac passes through here, and must never wait for the bar's own work
+        Thread {
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+            CFRunLoopRun()
+        }.start()
+    }
+}
+
 /// Windows-style Start panel: search box, then every app; Return opens the first match, Esc closes.
 struct AppsPanelView: View {
     @ObservedObject var bar: Bar
@@ -642,6 +694,10 @@ final class BarPanel: NSPanel {
 
     static func main() {
         let args = CommandLine.arguments
+        if args.contains("--tapcheck") {   // can this copy hold the pointer (needs the Accessibility permission)? (testing)
+            ResizeStop.start()
+            print(ResizeStop.tap == nil ? "no tap: Accessibility permission missing" : "tap ok"); exit(0)
+        }
         if args.contains("--selftest") {
             precondition(clickAction(running: false, frontmost: false, hidden: false) == .launch)
             precondition(clickAction(running: true, frontmost: true, hidden: false) == .hide)
@@ -651,6 +707,13 @@ final class BarPanel: NSPanel {
             order.move(fromOffsets: [0], toOffset: 2 + 1); precondition(order == ["b", "c", "a", "d"])
             order.move(fromOffsets: [2], toOffset: 0); precondition(order == ["a", "b", "c", "d"])
             precondition(wifiLevel(rssi: -50) == 1 && wifiLevel(rssi: -100) == 0.1 && wifiLevel(rssi: -70) == 0.5)
+            // A drag from a window's bottom edge may go no lower than the bar; any other drag is left alone
+            let win = [CGRect(x: 100, y: 100, width: 400, height: 300), CGRect(x: 0, y: 0, width: 1000, height: 900)]   // front to back
+            func stop(_ x: CGFloat, _ y: CGFloat, _ w: [CGRect] = win) -> CGFloat? { ResizeStop.limit(for: CGPoint(x: x, y: y), windows: w, barTop: 1000, width: 1920) }
+            precondition(stop(300, 398) == 998 && stop(300, 403) == 1003 && stop(497, 402) == 1002, "bottom edge and corner stop at the bar")
+            precondition(stop(300, 250) == nil && stop(498, 250) == nil && stop(300, 102) == nil, "inside, side and top are not a bottom resize")
+            precondition(stop(700, 899) == 999 && stop(300, 899) == 999 && stop(2500, 899) == nil, "the window behind; not on another screen")
+            precondition(stop(300, 1099, [CGRect(x: 0, y: 500, width: 600, height: 600)]) == nil, "a window already under the bar is left alone")
             let t = NSTemporaryDirectory() + "sill-selftest-\(getpid())", fm = FileManager.default
             for d in ["/A/Kit/Paint.app", "/A/Kit/Uninstall Paint.app", "/A/Top.app", "/Else/Cloud.app"] { try! fm.createDirectory(atPath: t + d, withIntermediateDirectories: true) }
             try! fm.createSymbolicLink(atPath: t + "/A/Kit/Kit Cloud", withDestinationPath: t + "/Else/Cloud.app")
@@ -853,6 +916,7 @@ final class BarPanel: NSPanel {
         // Window counts and badges have no notification; poll them
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [bar, tray] _ in MainActor.assumeIsolated { bar.refresh(); tray.refresh(); bar.fitWindows(onlyFront: false) } }
         // The front app's windows are the ones being opened, zoomed and moved: check those often
+        ResizeStop.start()
         fitTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [bar] _ in MainActor.assumeIsolated { bar.fitWindows(onlyFront: true) } }
     }
 

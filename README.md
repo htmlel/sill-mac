@@ -77,6 +77,8 @@ Finder isn't shown on the bar.
 
 - Sill can't reserve screen space the way the Dock does, so a maximized
   window may sit under the bar for a split second before Sill trims it.
+- Dragging a window's bottom edge stops at the top of the bar: Sill holds
+  the pointer there for the length of the drag.
 - Network names show as "Connected": macOS only gives Wi-Fi names to apps
   with Location access.
 - Turning Bluetooth on and off uses an undocumented Apple function (the one
