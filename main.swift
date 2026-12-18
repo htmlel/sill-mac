@@ -3,6 +3,8 @@ import AppKit
 import SwiftUI
 import ScreenCaptureKit
 import ApplicationServices
+import CoreWLAN
+import CoreLocation
 
 // Private but stable (AltTab and others use it): the CGWindowID behind an AX window, to match it with its thumbnail.
 @_silgen_name("_AXUIElementGetWindow") func _AXUIElementGetWindow(_ e: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -157,6 +159,35 @@ func subfolders(_ d: String) -> [String] {
                     setPosition(w, CGPoint(x: g.minX, y: max(screen.frame.height - screen.visibleFrame.maxY, barTop - g.height)))
                 }
             }
+        }
+    }
+
+    /// Cascade, stack or tile every open window on the main screen, between the menu bar and the bar.
+    func arrange(_ how: Arrange) {
+        guard AXIsProcessTrusted(), let screen = NSScreen.screens.first else { return }
+        let top = screen.frame.height - screen.visibleFrame.maxY, barTop = screen.frame.height - barPanel.frame.height
+        let windows = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isHidden }
+            .flatMap { axWindows($0.processIdentifier) }
+            .filter { w in
+                guard let f = frame(of: w), attr(w, kAXMinimizedAttribute) as? Bool != true, attr(w, "AXFullScreen") as? Bool != true else { return false }
+                return f.midX >= 0 && f.midX < screen.frame.width   // on the main screen
+            }
+        let frames = arrangement(how, count: windows.count, in: CGRect(x: 0, y: top, width: screen.frame.width, height: barTop - top))
+        for (w, f) in zip(windows, frames) {
+            setPosition(w, f.origin); setSize(w, f.size)
+            setPosition(w, f.origin)   // again: some windows only take the size once they are in place
+        }
+    }
+
+    /// Windows' "Show the desktop": hides every app; the same menu item then brings back the ones it hid.
+    @Published var hiddenForDesktop: [NSRunningApplication] = []
+    func toggleDesktop() {
+        if hiddenForDesktop.isEmpty {
+            hiddenForDesktop = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isHidden }
+            NSWorkspace.shared.hideOtherApplications()
+        } else {
+            hiddenForDesktop.forEach { $0.unhide() }
+            hiddenForDesktop = []
         }
     }
 
@@ -473,6 +504,26 @@ struct AppsButton: View {
     }
 }
 
+/// Windows' three ways to lay out the open windows. Gives one frame per window, in `area`.
+enum Arrange { case cascade, stacked, sideBySide }
+func arrangement(_ how: Arrange, count: Int, in area: CGRect) -> [CGRect] {
+    guard count > 0 else { return [] }
+    switch how {
+    case .cascade:   // same size, each a step down and right of the one before, starting over when the steps run out
+        let size = CGSize(width: area.width * 0.7, height: area.height * 0.7)
+        let steps = max(1, Int(min(area.width - size.width, area.height - size.height) / 28) + 1)
+        return (0..<count).map { CGRect(origin: CGPoint(x: area.minX + CGFloat($0 % steps) * 28, y: area.minY + CGFloat($0 % steps) * 28), size: size) }
+    case .stacked, .sideBySide:   // a grid: stacked fills rows first (up to 4), side by side fills columns first
+        let lines = min(count, 4), across = (count + lines - 1) / lines
+        let (rows, cols) = how == .stacked ? (lines, across) : (across, lines)
+        let w = area.width / CGFloat(cols), h = area.height / CGFloat(rows)
+        return (0..<count).map { i in
+            let (r, c) = how == .stacked ? (i % rows, i / rows) : (i / cols, i % cols)
+            return CGRect(x: area.minX + CGFloat(c) * w, y: area.minY + CGFloat(r) * h, width: w, height: h)
+        }
+    }
+}
+
 /// macOS lets a window grow under the bar while its bottom edge is dragged (fitWindows only tidies up afterwards).
 /// This holds the pointer at the bar's top for the length of such a drag, so the edge stops there.
 enum ResizeStop {
@@ -607,7 +658,7 @@ struct TrashButton: View {
 
 struct BarView: View {
     @ObservedObject var bar: Bar
-    let tray: Tray
+    @ObservedObject var tray: Tray
     var body: some View {
         HStack(spacing: 6) {
             AppsButton(bar: bar)
@@ -628,6 +679,15 @@ struct BarView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())   // so the empty part of the bar takes the right-click too
         .contextMenu {   // Windows' taskbar menu; buttons with their own menu keep theirs
+            ForEach(TrayKind.allCases) { k in
+                Toggle("Show \(k.title) button", isOn: Binding(get: { !tray.hidden.contains(k.rawValue) }, set: { tray.show(k, $0) }))
+            }
+            Divider()
+            Button("Cascade windows") { bar.arrange(.cascade) }
+            Button("Show windows stacked") { bar.arrange(.stacked) }
+            Button("Show windows side by side") { bar.arrange(.sideBySide) }
+            Button(bar.hiddenForDesktop.isEmpty ? "Show the desktop" : "Show open windows") { bar.toggleDesktop() }
+            Divider()
             Button("Activity Monitor") {
                 NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"), configuration: .init())
             }
@@ -694,6 +754,10 @@ final class BarPanel: NSPanel {
 
     static func main() {
         let args = CommandLine.arguments
+        if args.contains("--wificheck") {   // may this copy see network names, and how many are in range? Asks for nothing. (testing)
+            let wifi = CWWiFiClient.shared().interface(), named = (wifi?.cachedScanResults() ?? []).filter { $0.ssid != nil }.count
+            print("location status:", CLLocationManager().authorizationStatus.rawValue, "current name known:", wifi?.ssid() != nil, "named networks from the last scan:", named); exit(0)
+        }
         if args.contains("--tapcheck") {   // can this copy hold the pointer (needs the Accessibility permission)? (testing)
             ResizeStop.start()
             print(ResizeStop.tap == nil ? "no tap: Accessibility permission missing" : "tap ok"); exit(0)
@@ -707,6 +771,14 @@ final class BarPanel: NSPanel {
             order.move(fromOffsets: [0], toOffset: 2 + 1); precondition(order == ["b", "c", "a", "d"])
             order.move(fromOffsets: [2], toOffset: 0); precondition(order == ["a", "b", "c", "d"])
             precondition(wifiLevel(rssi: -50) == 1 && wifiLevel(rssi: -100) == 0.1 && wifiLevel(rssi: -70) == 0.5)
+            let area = CGRect(x: 0, y: 30, width: 1200, height: 800)
+            precondition(arrangement(.stacked, count: 2, in: area) == [CGRect(x: 0, y: 30, width: 1200, height: 400), CGRect(x: 0, y: 430, width: 1200, height: 400)], "stacked: rows")
+            precondition(arrangement(.sideBySide, count: 3, in: area).map(\.minX) == [0, 400, 800] && arrangement(.sideBySide, count: 3, in: area)[2].height == 800, "side by side: columns")
+            precondition(arrangement(.sideBySide, count: 6, in: area).last == CGRect(x: 300, y: 430, width: 300, height: 400), "more than four wrap into a grid")
+            let fan = arrangement(.cascade, count: 12, in: area)
+            precondition(fan[1].minX == 28 && fan[1].minY == 58 && fan.allSatisfy { area.contains($0) } && arrangement(.cascade, count: 0, in: area).isEmpty, "cascade stays on screen")
+            let paired = [("Buds", 2), ("K380", 0), ("Buds", 1), ("Phone", 1), ("Phone", 0)]
+            precondition(bestPerName(paired, name: \.0, rank: \.1).map { "\($0.0)\($0.1)" } == ["Buds1", "K3800", "Phone0"], "one Bluetooth row per name, the best one")
             // A drag from a window's bottom edge may go no lower than the bar; any other drag is left alone
             let win = [CGRect(x: 100, y: 100, width: 400, height: 300), CGRect(x: 0, y: 0, width: 1000, height: 900)]   // front to back
             func stop(_ x: CGFloat, _ y: CGFloat, _ w: [CGRect] = win) -> CGFloat? { ResizeStop.limit(for: CGPoint(x: x, y: y), windows: w, barTop: 1000, width: 1920) }

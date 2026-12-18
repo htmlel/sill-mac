@@ -13,13 +13,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.5</string>
+	<string>1.6</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Sill asks Finder to empty the Trash.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Sill needs this to show the names of Wi-Fi networks. macOS only gives them to apps allowed to use Location; Sill never reads where you are.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Sill needs this to show the names of Wi-Fi networks. macOS only gives them to apps allowed to use Location; Sill never reads where you are.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Sill shows Bluetooth on the taskbar and connects your devices.</string>
 </dict>

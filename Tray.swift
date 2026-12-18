@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 import CoreWLAN
+import CoreLocation
 import IOBluetooth
 import CoreAudio
 import AudioToolbox
@@ -13,6 +14,7 @@ import IOKit.ps
 enum TrayKind: String, CaseIterable, Identifiable {
     case wifi, bluetooth, sound, battery
     var id: String { "tray." + rawValue }
+    var title: String { ["wifi": "Wi-Fi", "bluetooth": "Bluetooth", "sound": "Sound", "battery": "Battery"][rawValue]! }
     var settings: String {
         switch self {
         case .wifi: "com.apple.wifi-settings-extension"
@@ -25,6 +27,20 @@ enum TrayKind: String, CaseIterable, Identifiable {
 
 /// Wi-Fi bars from signal strength: -90 dBm or worse = weakest, -50 or better = full.
 func wifiLevel(rssi: Int) -> Double { min(1, max(0.1, Double(rssi + 90) / 40)) }
+
+/// One item per name, the one with the lowest rank, in the order the names first appear.
+/// shortcut: two different devices with the very same name show as one row; key on more than the name if that ever hides a device.
+func bestPerName<T>(_ items: [T], name: (T) -> String, rank: (T) -> Int) -> [T] {
+    var best: [String: T] = [:], order: [String] = []
+    for item in items {
+        let n = name(item)
+        if let kept = best[n] { if rank(item) < rank(kept) { best[n] = item } } else { best[n] = item; order.append(n) }
+    }
+    return order.compactMap { best[$0] }
+}
+
+/// A Wi-Fi network in range. `known`: this Mac has joined it before, so its password is in the keychain.
+struct Network: Identifiable { let id: String; let rssi: Int; let secure: Bool; let known: Bool; let net: CWNetwork }
 
 struct BTDevice: Identifiable { let id: String; let name: String; let connected: Bool; let device: IOBluetoothDevice }
 struct Output: Identifiable { let id: AudioDeviceID; let name: String }
@@ -78,6 +94,19 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
     @Published var wifiOn = false
     @Published var ssid: String?
     @Published var rssi = 0
+    /// Tray buttons switched off in the bar's right-click menu.
+    @Published var hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenTray") ?? [])
+    func show(_ k: TrayKind, _ on: Bool) {
+        if on { hidden.remove(k.rawValue) } else { hidden.insert(k.rawValue) }
+        UserDefaults.standard.set(Array(hidden), forKey: "hiddenTray")
+    }
+    @Published var nets: [Network] = []
+    @Published var asking: String?     // the network whose password is being typed
+    @Published var wifiNote: String?   // "Joining…", or why joining failed
+    private let location = CLLocationManager()
+    private var scanning = false
+    /// macOS only gives network names to apps allowed to use Location.
+    var locationOK: Bool { location.authorizationStatus == .authorizedAlways }
     @Published var btOn = false
     @Published var devices: [BTDevice] = []
     @Published var volume: Float = 0
@@ -99,6 +128,7 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
         rssi = wifi?.rssiValue() ?? 0
         btOn = IOBluetoothHostController.default()?.powerState == kBluetoothHCIPowerStateON
         if open == .bluetooth { loadDevices() }
+        if open == .wifi, nets.isEmpty, wifiOn, locationOK { loadNetworks() }   // Location was just allowed, or Wi-Fi just came on
         var dev = AudioDeviceID(0)
         _ = audioGet(system, addr(kAudioHardwarePropertyDefaultOutputDevice), &dev)
         out = dev
@@ -110,10 +140,64 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
         batt = battery()
     }
 
+    /// The networks in range: what the last scan found at once, then a fresh scan (it takes a few seconds).
+    func loadNetworks() {
+        guard let wifi = CWWiFiClient.shared().interface() else { return }
+        let known = Set((wifi.configuration()?.networkProfiles.array as? [CWNetworkProfile] ?? []).compactMap(\.ssid))
+        func show(_ found: Set<CWNetwork>) {
+            let rows = found.compactMap { n in n.ssid.map { Network(id: $0, rssi: n.rssiValue, secure: !n.supportsSecurity(.none), known: known.contains($0), net: n) } }
+            nets = bestPerName(rows, name: \.id) { -$0.rssi }.sorted { $0.rssi > $1.rssi }   // one row per name: its strongest access point
+        }
+        show(wifi.cachedScanResults() ?? [])
+        guard !scanning else { return }
+        scanning = true
+        DispatchQueue.global().async {
+            let found = (try? wifi.scanForNetworks(withSSID: nil)) ?? []
+            DispatchQueue.main.async { self.scanning = false; if self.open == .wifi, !found.isEmpty { show(found) } }
+        }
+    }
+
+    func askLocation() {
+        if location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
+        else { close(); NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!) }
+    }
+
+    /// Joins a network. One that is locked and new asks for its password first (a second call brings it).
+    func join(_ n: Network, password: String? = nil) {
+        guard let wifi = CWWiFiClient.shared().interface(), n.id != ssid else { return }
+        if n.secure && !n.known && password == nil { asking = n.id; return }
+        (asking, wifiNote) = (nil, "Joining \(n.id)…")
+        let device = wifi.interfaceName ?? "en0"
+        DispatchQueue.global().async {
+            var problem: String?
+            do { try wifi.associate(to: n.net, password: password) } catch {
+                problem = error.localizedDescription
+                if password == nil {   // a network joined before: the system's own tool can use the password in the keychain
+                    let tool = Process(), said = Pipe()
+                    tool.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+                    tool.arguments = ["-setairportnetwork", device, n.id]
+                    (tool.standardOutput, tool.standardError) = (said, said)
+                    if (try? tool.run()) != nil {   // it says nothing when it worked
+                        let text = String(data: said.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        tool.waitUntilExit()
+                        problem = text.isEmpty ? nil : text
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.wifiNote = problem.map { "Couldn't join \(n.id): \($0)" }
+                self.refresh()
+            }
+        }
+    }
+
     func loadDevices() {
-        devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).map {
+        let all = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).map {
             BTDevice(id: $0.addressString ?? $0.name ?? "?", name: $0.name ?? $0.addressString ?? "Device", connected: $0.isConnected(), device: $0)
-        }.sorted { ($0.connected ? 0 : 1, $0.name) < ($1.connected ? 0 : 1, $1.name) }
+        }
+        // Earbuds and phones are paired twice, once per kind of Bluetooth: show the connected one, else the classic one (the one Connect works on)
+        devices = bestPerName(all, name: \.name) { $0.connected ? 0 : $0.device.classOfDevice != 0 ? 1 : 2 }
+            .sorted { ($0.connected ? 0 : 1, $0.name) < ($1.connected ? 0 : 1, $1.name) }
     }
 
     // MARK: actions
@@ -141,6 +225,7 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
         open = k
         refresh()
         if k == .bluetooth { loadDevices(); outs = [] }
+        if k == .wifi { (asking, wifiNote) = (nil, nil); loadNetworks() }
         if k == .sound { outs = outputs() }
         DispatchQueue.main.async { self.place(k) }
     }
@@ -168,7 +253,7 @@ struct TrayIcons: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(TrayKind.allCases) { k in
-                if k != .battery || tray.batt != nil {
+                if (k != .battery || tray.batt != nil) && !tray.hidden.contains(k.rawValue) {
                     icon(k).frame(minWidth: 30, minHeight: 34)
                         .padding(.horizontal, 3)
                         .background(Color.white.opacity(tray.open == k ? 0.2 : 0), in: RoundedRectangle(cornerRadius: 5))
@@ -204,6 +289,7 @@ struct TrayIcons: View {
 
 struct TrayPanelView: View {
     @ObservedObject var tray: Tray
+    @State private var password = ""
     var body: some View {
         if let k = tray.open {
             VStack(alignment: .leading, spacing: 10) {
@@ -211,7 +297,29 @@ struct TrayPanelView: View {
                 case .wifi:
                     Toggle(isOn: Binding(get: { tray.wifiOn }, set: { tray.setWifi($0) })) { Text("Wi-Fi").font(.headline) }.toggleStyle(.switch)
                     if tray.wifiOn {
-                        Label(tray.ssid ?? (tray.rssi != 0 ? "Connected" : "Not connected"), systemImage: "wifi")
+                        if !tray.locationOK {   // no names without it: say so, and show at least whether there is a connection
+                            Label(tray.rssi != 0 ? "Connected" : "Not connected", systemImage: "wifi")
+                            Button("Allow Location to see the networks…") { tray.askLocation() }.buttonStyle(.plain).foregroundStyle(.tint)
+                        } else if tray.nets.isEmpty {
+                            Text("Looking for networks…").foregroundStyle(.secondary)
+                        }
+                        ForEach(tray.nets.prefix(12)) { n in
+                            Button { password = ""; tray.join(n) } label: {
+                                HStack {
+                                    Image(systemName: "checkmark").opacity(n.id == tray.ssid ? 1 : 0)
+                                    Text(n.id).lineLimit(1)
+                                    Spacer()
+                                    if n.secure { Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary) }
+                                    Image(systemName: "wifi", variableValue: wifiLevel(rssi: n.rssi))
+                                }
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            if tray.asking == n.id {
+                                SecureField("Password, then Return", text: $password).textFieldStyle(.roundedBorder)
+                                    .onSubmit { tray.join(n, password: password); password = "" }
+                            }
+                        }
+                        if let note = tray.wifiNote { Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                 case .bluetooth:
                     Toggle(isOn: Binding(get: { tray.btOn }, set: { tray.setBluetooth($0) })) { Text("Bluetooth").font(.headline) }.toggleStyle(.switch)
@@ -244,7 +352,7 @@ struct TrayPanelView: View {
                     }
                 }
                 Divider()
-                Button("\(["wifi": "Wi-Fi", "bluetooth": "Bluetooth", "sound": "Sound", "battery": "Battery"][k.rawValue]!) Settings…") { tray.openSettings(k) }
+                Button("\(k.title) Settings…") { tray.openSettings(k) }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
             }
             .frame(width: 280, alignment: .leading)
@@ -253,6 +361,7 @@ struct TrayPanelView: View {
             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             .environment(\.colorScheme, .dark)
             .onChange(of: tray.devices.count) { tray.place(k) }
+            .onChange(of: "\(tray.nets.count) \(tray.asking ?? "") \(tray.wifiNote ?? "") \(tray.locationOK)") { tray.place(k) }
             .onChange(of: tray.outs.count) { tray.place(k) }
         }
     }

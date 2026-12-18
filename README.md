@@ -24,11 +24,14 @@ a Start panel with search, a system tray and a clock.
 - **Badges:** unread counts (Mail, Messages and so on) as red badges.
 - **Trash** at the end of the pins: click to open, drop files on it to trash
   them, right-click to empty.
-- **Tray:** Wi-Fi, Bluetooth (on/off and connecting paired devices), Sound
+- **Tray:** Wi-Fi (on/off, networks in range, click to join), Bluetooth
+  (on/off and connecting paired devices), Sound
   (volume, mute, output picker) and Battery, each with a small panel and a
   link to its System Settings page.
 - **Clock** with the date.
-- **Right-click the empty bar** for Activity Monitor.
+- **Right-click the empty bar** for the taskbar menu: show or hide each
+  tray button, Cascade windows, Show windows stacked, Show windows side by
+  side, Show the desktop, and Activity Monitor.
 - **Keeps windows clear of the bar:** a window that runs under it is
   shortened (or moved up if it can't shrink).
 - **Out of the way in fullscreen:** the bar doesn't show over fullscreen apps
@@ -79,8 +82,10 @@ Finder isn't shown on the bar.
   window may sit under the bar for a split second before Sill trims it.
 - Dragging a window's bottom edge stops at the top of the bar: Sill holds
   the pointer there for the length of the drag.
-- Network names show as "Connected": macOS only gives Wi-Fi names to apps
-  with Location access.
+- The Wi-Fi panel lists the networks in range and joins the one you click.
+  macOS only gives network names to apps with Location access, so the panel
+  asks for it once; until then it shows just "Connected". Sill never reads
+  where you are.
 - Turning Bluetooth on and off uses an undocumented Apple function (the one
   `blueutil` uses), and window previews use another
   (`_AXUIElementGetWindow`). A macOS update could break either.
