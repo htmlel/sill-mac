@@ -61,6 +61,21 @@ func dockBadges() -> [String: String] {
     return out
 }
 
+// Apps in these folders, by name, one per name. A link that points at an app counts (Adobe's "Adobe Creative Cloud"); uninstallers don't.
+func appsIn(_ dirs: [String]) -> [URL] {
+    let fm = FileManager.default
+    let found: [URL] = dirs.flatMap { d in (try? fm.contentsOfDirectory(atPath: d))?.map { URL(fileURLWithPath: d).appendingPathComponent($0) } ?? [] }
+    let apps: [URL] = found.map { $0.pathExtension == "app" ? $0 : $0.resolvingSymlinksInPath() }
+        .filter { $0.pathExtension == "app" && !$0.lastPathComponent.contains("Uninstall") }
+    func name(_ u: URL) -> String { u.deletingPathExtension().lastPathComponent }
+    return apps.sorted { name($0).localizedCaseInsensitiveCompare(name($1)) == .orderedAscending }
+        .reduce(into: [URL]()) { out, u in if out.last?.lastPathComponent != u.lastPathComponent { out.append(u) } }
+}
+// Folders inside an apps folder (Utilities, "Adobe Photoshop 2027", ...): vendors keep their apps one level down.
+func subfolders(_ d: String) -> [String] {
+    (try? FileManager.default.contentsOfDirectory(atPath: d))?.filter { !$0.hasSuffix(".app") }.map { d + "/" + $0 } ?? []
+}
+
 @MainActor final class Bar: ObservableObject {
     @Published var pinned: [Tile] = []
     @Published var running: [Tile] = []
@@ -85,13 +100,12 @@ func dockBadges() -> [String: String] {
         set { UserDefaults.standard.set(newValue, forKey: "pins"); refresh() }
     }
 
-    lazy var allApps: [URL] = {
-        let fm = FileManager.default
-        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-        return dirs.flatMap { d in (try? fm.contentsOfDirectory(atPath: d))?.filter { $0.hasSuffix(".app") }.map { URL(fileURLWithPath: d).appendingPathComponent($0) } ?? [] }
-            .sorted { $0.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveCompare($1.deletingPathExtension().lastPathComponent) == .orderedAscending }
-            .reduce(into: [URL]()) { out, u in if out.last?.lastPathComponent != u.lastPathComponent { out.append(u) } }
-    }()
+    /// The Start panel's list. Read again each time the panel opens, so a newly installed app is there.
+    @Published var allApps: [URL] = []
+    func loadApps() {
+        let top = ["/Applications", NSHomeDirectory() + "/Applications"]
+        allApps = appsIn(top + top.flatMap(subfolders) + ["/System/Applications", "/System/Applications/Utilities"])
+    }
 
     // MARK: Start panel (a panel, not an NSMenu: a menu taller than the screen auto-scrolls while the cursor sits on the button)
 
@@ -107,6 +121,7 @@ func dockBadges() -> [String: String] {
         guard let a = anchors["apps"] else { return }
         let size = NSSize(width: 340, height: min(620, barPanel.screen.map { $0.visibleFrame.height - 20 } ?? 620))
         appsPanel.setFrame(NSRect(x: barPanel.frame.minX + a.minX, y: barPanel.frame.maxY + 6, width: size.width, height: size.height), display: true)
+        loadApps()
         appsPanel.makeKeyAndOrderFront(nil)
     }
 
@@ -198,8 +213,10 @@ func dockBadges() -> [String: String] {
     }
 
     func icon(_ id: String, _ url: URL) -> NSImage {
-        if let i = icons[id] { return i }
-        let i = NSWorkspace.shared.icon(forFile: url.path); icons[id] = i; return i
+        // Kept by the app's change date too, so a rebuilt or updated app shows its new icon
+        let key = id + "|\(((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        if let i = icons[key] { return i }
+        let i = NSWorkspace.shared.icon(forFile: url.path); icons[key] = i; return i
     }
 
     func refresh() {
@@ -634,6 +651,11 @@ final class BarPanel: NSPanel {
             order.move(fromOffsets: [0], toOffset: 2 + 1); precondition(order == ["b", "c", "a", "d"])
             order.move(fromOffsets: [2], toOffset: 0); precondition(order == ["a", "b", "c", "d"])
             precondition(wifiLevel(rssi: -50) == 1 && wifiLevel(rssi: -100) == 0.1 && wifiLevel(rssi: -70) == 0.5)
+            let t = NSTemporaryDirectory() + "sill-selftest-\(getpid())", fm = FileManager.default
+            for d in ["/A/Kit/Paint.app", "/A/Kit/Uninstall Paint.app", "/A/Top.app", "/Else/Cloud.app"] { try! fm.createDirectory(atPath: t + d, withIntermediateDirectories: true) }
+            try! fm.createSymbolicLink(atPath: t + "/A/Kit/Kit Cloud", withDestinationPath: t + "/Else/Cloud.app")
+            precondition(appsIn([t + "/A"] + subfolders(t + "/A")).map(\.lastPathComponent) == ["Cloud.app", "Paint.app", "Top.app"])
+            try? fm.removeItem(atPath: t)
             print("selftest ok"); return
         }
         let app = NSApplication.shared
@@ -682,6 +704,17 @@ final class BarPanel: NSPanel {
             let path = CommandLine.arguments[i + 1], f = screen.frame
             Task {
                 let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: f.width / 2, y: 0, width: f.width / 2, height: 34))
+                if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        // --region <png> <x> <y> <w> <h>: capture that part of the screen, measured from the top left (for testing other apps' menus)
+        if let i = CommandLine.arguments.firstIndex(of: "--region"), i + 5 < CommandLine.arguments.count {
+            let path = CommandLine.arguments[i + 1], n = (2...5).map { Double(CommandLine.arguments[i + $0]) ?? 0 }
+            Task {
+                let img = try? await SCScreenshotManager.captureImage(in: CGRect(x: n[0], y: n[1], width: n[2], height: n[3]))
                 if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
                 NSApp.terminate(nil)
             }
