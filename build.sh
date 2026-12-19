@@ -20,4 +20,5 @@ codesign --force -s "${ID:--}" "$APP"
 "$APP/Contents/MacOS/Sill" --selftest
 
 # Install the fresh build in Applications
-rm -rf "/Applications/Sill.app" && ditto "$APP" "/Applications/Sill.app"
+# Copied next to it first and swapped in, so the taskbar never catches a half-copied app (it showed a blank icon)
+rm -rf "/Applications/.Sill.new" && ditto "$APP" "/Applications/.Sill.new" && rm -rf "/Applications/Sill.app" && mv "/Applications/.Sill.new" "/Applications/Sill.app"

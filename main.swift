@@ -246,9 +246,12 @@ func subfolders(_ d: String) -> [String] {
 
     func icon(_ id: String, _ url: URL) -> NSImage {
         // Kept by the app's change date too, so a rebuilt or updated app shows its new icon
-        let key = id + "|\(((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        let changed = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let key = id + "|\(changed?.timeIntervalSince1970 ?? 0)"
         if let i = icons[key] { return i }
-        let i = NSWorkspace.shared.icon(forFile: url.path); icons[key] = i; return i
+        let i = NSWorkspace.shared.icon(forFile: url.path)
+        if changed != nil { icons[key] = i }   // an app that is missing for a moment (being replaced by an update) gets a blank: don't keep that one
+        return i
     }
 
     func refresh() {
