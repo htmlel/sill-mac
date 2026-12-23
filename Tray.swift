@@ -39,6 +39,25 @@ func bestPerName<T>(_ items: [T], name: (T) -> String, rank: (T) -> Int) -> [T] 
     return order.compactMap { best[$0] }
 }
 
+/// The addresses macOS itself counts as connected, from system_profiler's report, spelled as IOBluetooth spells them ("aa-bb-…").
+/// IOBluetooth alone is not enough: it called earbuds that were playing "not connected".
+func btConnected(_ report: Data) -> Set<String> {
+    let parts = ((try? JSONSerialization.jsonObject(with: report)) as? [String: Any])?["SPBluetoothDataType"] as? [[String: Any]] ?? []
+    let devices = parts.flatMap { $0["device_connected"] as? [[String: Any]] ?? [] }.flatMap(\.values)
+    return Set(devices.compactMap { ($0 as? [String: Any])?["device_address"] as? String }.map { $0.lowercased().replacingOccurrences(of: ":", with: "-") })
+}
+
+/// The paired Bluetooth devices, one row per name, connected ones first. `live`: addresses macOS says are connected.
+@MainActor func pairedList(live: Set<String> = []) -> [BTDevice] {
+    let all = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).map {
+        BTDevice(id: $0.addressString ?? $0.name ?? "?", name: $0.name ?? $0.addressString ?? "Device",
+                 connected: $0.isConnected() || live.contains(($0.addressString ?? "").lowercased()), device: $0)
+    }
+    // Earbuds and phones are paired twice, once per kind of Bluetooth: show the connected one, else the classic one (the one Connect works on)
+    return bestPerName(all, name: \.name) { $0.connected ? 0 : $0.device.classOfDevice != 0 ? 1 : 2 }
+        .sorted { ($0.connected ? 0 : 1, $0.name) < ($1.connected ? 0 : 1, $1.name) }
+}
+
 /// A Wi-Fi network in range. `known`: this Mac has joined it before, so its password is in the keychain.
 struct Network: Identifiable { let id: String; let rssi: Int; let secure: Bool; let known: Bool; let net: CWNetwork }
 
@@ -106,7 +125,9 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
     private let location = CLLocationManager()
     private var scanning = false
     /// macOS only gives network names to apps allowed to use Location.
-    var locationOK: Bool { location.authorizationStatus == .authorizedAlways }
+    var locationOK: Bool { location.authorizationStatus.rawValue >= 3 }   // allowed, always or while in use
+    @Published var locationOff = false   // Location Services is off for the whole Mac: asking then shows no prompt at all
+
     @Published var btOn = false
     @Published var devices: [BTDevice] = []
     @Published var volume: Float = 0
@@ -128,6 +149,7 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
         rssi = wifi?.rssiValue() ?? 0
         btOn = IOBluetoothHostController.default()?.powerState == kBluetoothHCIPowerStateON
         if open == .bluetooth { loadDevices() }
+        if open == .wifi { locationOff = !CLLocationManager.locationServicesEnabled() }
         if open == .wifi, nets.isEmpty, wifiOn, locationOK { loadNetworks() }   // Location was just allowed, or Wi-Fi just came on
         var dev = AudioDeviceID(0)
         _ = audioGet(system, addr(kAudioHardwarePropertyDefaultOutputDevice), &dev)
@@ -158,7 +180,7 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
     }
 
     func askLocation() {
-        if location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
+        if !locationOff && location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
         else { close(); NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!) }
     }
 
@@ -191,13 +213,20 @@ func battery() -> (percent: Int, charging: Bool, plugged: Bool)? {
         }
     }
 
+    private var liveBT: Set<String> = [], btBusy = false
     func loadDevices() {
-        let all = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).map {
-            BTDevice(id: $0.addressString ?? $0.name ?? "?", name: $0.name ?? $0.addressString ?? "Device", connected: $0.isConnected(), device: $0)
+        devices = pairedList(live: liveBT)
+        guard !btBusy else { return }
+        btBusy = true
+        DispatchQueue.global().async {   // the system's report takes a moment: the list shows at once and is corrected when it arrives
+            let p = Process(), out = Pipe()
+            (p.executableURL, p.arguments, p.standardOutput, p.standardError) = (URL(fileURLWithPath: "/usr/sbin/system_profiler"), ["SPBluetoothDataType", "-json"], out, FileHandle.nullDevice)
+            let live = (try? p.run()) == nil ? [] : btConnected(out.fileHandleForReading.readDataToEndOfFile())
+            DispatchQueue.main.async {
+                self.btBusy = false
+                if live != self.liveBT { self.liveBT = live; self.devices = pairedList(live: live) }
+            }
         }
-        // Earbuds and phones are paired twice, once per kind of Bluetooth: show the connected one, else the classic one (the one Connect works on)
-        devices = bestPerName(all, name: \.name) { $0.connected ? 0 : $0.device.classOfDevice != 0 ? 1 : 2 }
-            .sorted { ($0.connected ? 0 : 1, $0.name) < ($1.connected ? 0 : 1, $1.name) }
     }
 
     // MARK: actions
@@ -299,7 +328,12 @@ struct TrayPanelView: View {
                     if tray.wifiOn {
                         if !tray.locationOK {   // no names without it: say so, and show at least whether there is a connection
                             Label(tray.rssi != 0 ? "Connected" : "Not connected", systemImage: "wifi")
-                            Button("Allow Location to see the networks…") { tray.askLocation() }.buttonStyle(.plain).foregroundStyle(.tint)
+                            Button(tray.locationOff ? "Turn on Location Services to see the networks…" : "Allow Location to see the networks…") { tray.askLocation() }
+                                .buttonStyle(.plain).foregroundStyle(.tint)
+                            if tray.locationOff {
+                                Text("macOS hides Wi-Fi names from every app while Location Services is off. Turn it on, then allow Sill in the same list.")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                         } else if tray.nets.isEmpty {
                             Text("Looking for networks…").foregroundStyle(.secondary)
                         }
@@ -361,7 +395,7 @@ struct TrayPanelView: View {
             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             .environment(\.colorScheme, .dark)
             .onChange(of: tray.devices.count) { tray.place(k) }
-            .onChange(of: "\(tray.nets.count) \(tray.asking ?? "") \(tray.wifiNote ?? "") \(tray.locationOK)") { tray.place(k) }
+            .onChange(of: "\(tray.nets.count) \(tray.asking ?? "") \(tray.wifiNote ?? "") \(tray.locationOK) \(tray.locationOff)") { tray.place(k) }
             .onChange(of: tray.outs.count) { tray.place(k) }
         }
     }

@@ -4,6 +4,7 @@ import SwiftUI
 import ScreenCaptureKit
 import ApplicationServices
 import CoreWLAN
+import IOBluetooth
 import CoreLocation
 
 // Private but stable (AltTab and others use it): the CGWindowID behind an AX window, to match it with its thumbnail.
@@ -237,11 +238,14 @@ func subfolders(_ d: String) -> [String] {
         a.addButton(withTitle: "Empty Trash"); a.addButton(withTitle: "Cancel")
         a.buttons[0].hasDestructiveAction = true
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        // Finder empties it the same way the Dock does (locked and in-use items included)
-        var err: NSDictionary?
-        NSAppleScript(source: "tell application \"Finder\" to empty trash")?.executeAndReturnError(&err)
-        if let err { NSLog("Sill: empty trash failed: \(err)") }
-        refreshTrash()
+        // Finder empties it the same way the Dock does (locked and in-use items included).
+        // Off the main thread: a big Trash takes Finder seconds, and the bar stood still until it was done.
+        DispatchQueue.global().async {
+            var err: NSDictionary?
+            NSAppleScript(source: "tell application \"Finder\" to empty trash")?.executeAndReturnError(&err)
+            if let err { NSLog("Sill: empty trash failed: \(err)") }
+            DispatchQueue.main.async { self.refreshTrash() }
+        }
     }
 
     func icon(_ id: String, _ url: URL) -> NSImage {
@@ -757,9 +761,27 @@ final class BarPanel: NSPanel {
 
     static func main() {
         let args = CommandLine.arguments
+        if args.contains("--askloc") {   // asks macOS for Location as the Wi-Fi panel's button does, and prints what happens for 8 seconds (testing)
+            let m = CLLocationManager()
+            print("location services on:", CLLocationManager.locationServicesEnabled(), "status before:", m.authorizationStatus.rawValue)
+            m.requestWhenInUseAuthorization()
+            for n in 1...8 { RunLoop.main.run(until: Date().addingTimeInterval(1)); print("after \(n)s status:", m.authorizationStatus.rawValue) }
+            exit(0)
+        }
         if args.contains("--wificheck") {   // may this copy see network names, and how many are in range? Asks for nothing. (testing)
             let wifi = CWWiFiClient.shared().interface(), named = (wifi?.cachedScanResults() ?? []).filter { $0.ssid != nil }.count
             print("location status:", CLLocationManager().authorizationStatus.rawValue, "current name known:", wifi?.ssid() != nil, "named networks from the last scan:", named); exit(0)
+        }
+        if args.contains("--btcheck") {   // what the Bluetooth list is built from, and the list itself (testing)
+            for d in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] {
+                print("paired:", d.name ?? "-", "| …" + String((d.addressString ?? "").suffix(5)), "| class", d.classOfDevice, "| connected", d.isConnected(),
+                      "| fresh", IOBluetoothDevice(addressString: d.addressString)?.isConnected() ?? false, "| handle", d.connectionHandle, "| rssi", d.rawRSSI(), "| lastSeen", d.recentAccessDate()?.timeIntervalSinceNow ?? 0)
+            }
+            let p = Process(), out = Pipe()
+            (p.executableURL, p.arguments, p.standardOutput, p.standardError) = (URL(fileURLWithPath: "/usr/sbin/system_profiler"), ["SPBluetoothDataType", "-json"], out, FileHandle.nullDevice)
+            let live = (try? p.run()) == nil ? [] : btConnected(out.fileHandleForReading.readDataToEndOfFile())
+            print("macOS counts \(live.count) connected")
+            print("list:", pairedList(live: live).map { "\($0.name)=\($0.connected ? "Connected" : "Connect")" }); exit(0)
         }
         if args.contains("--tapcheck") {   // can this copy hold the pointer (needs the Accessibility permission)? (testing)
             ResizeStop.start()
@@ -780,6 +802,8 @@ final class BarPanel: NSPanel {
             precondition(arrangement(.sideBySide, count: 6, in: area).last == CGRect(x: 300, y: 430, width: 300, height: 400), "more than four wrap into a grid")
             let fan = arrangement(.cascade, count: 12, in: area)
             precondition(fan[1].minX == 28 && fan[1].minY == 58 && fan.allSatisfy { area.contains($0) } && arrangement(.cascade, count: 0, in: area).isEmpty, "cascade stays on screen")
+            let report = Data(#"{"SPBluetoothDataType":[{"device_connected":[{"Buds":{"device_address":"AA:BB:0C:4D:0A:01"}},{"Mouse":{"device_address":"11:22:33:44:55:66"}}],"device_not_connected":[{"Old":{"device_address":"99:99:99:99:99:99"}}]}]}"#.utf8)
+            precondition(btConnected(report) == ["aa-bb-0c-4d-0a-01", "11-22-33-44-55-66"] && btConnected(Data("nonsense".utf8)).isEmpty, "the connected devices in macOS's Bluetooth report")
             let paired = [("Buds", 2), ("K380", 0), ("Buds", 1), ("Phone", 1), ("Phone", 0)]
             precondition(bestPerName(paired, name: \.0, rank: \.1).map { "\($0.0)\($0.1)" } == ["Buds1", "K3800", "Phone0"], "one Bluetooth row per name, the best one")
             // A drag from a window's bottom edge may go no lower than the bar; any other drag is left alone

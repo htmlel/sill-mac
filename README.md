@@ -84,8 +84,9 @@ Finder isn't shown on the bar.
   the pointer there for the length of the drag.
 - The Wi-Fi panel lists the networks in range and joins the one you click.
   macOS only gives network names to apps with Location access, so the panel
-  asks for it once; until then it shows just "Connected". Sill never reads
-  where you are.
+  asks for it once; until then it shows just "Connected". Location Services
+  has to be on for the Mac (the panel says so and opens that setting). Sill
+  never reads where you are.
 - Turning Bluetooth on and off uses an undocumented Apple function (the one
   `blueutil` uses), and window previews use another
   (`_AXUIElementGetWindow`). A macOS update could break either.
