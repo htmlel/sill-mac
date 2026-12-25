@@ -18,9 +18,10 @@ a Start panel with search, a system tray and a clock.
 - **Open apps** as wide buttons with their name. Apps with more than one
   window show the count and a ▾.
 - **Click** an app to open or switch to it; click the app you're already in
-  to hide it, like Windows.
+  to hide it, like Windows. An app with several windows shows them to pick
+  from instead.
 - **Window previews:** hover over an app to see its windows, click one to
-  jump to it.
+  jump to it. Only that window comes forward, not the whole app.
 - **Badges:** unread counts (Mail, Messages and so on) as red badges.
 - **Trash** at the end of the pins: click to open, drop files on it to trash
   them, right-click to empty.

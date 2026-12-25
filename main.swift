@@ -10,10 +10,30 @@ import CoreLocation
 // Private but stable (AltTab and others use it): the CGWindowID behind an AX window, to match it with its thumbnail.
 @_silgen_name("_AXUIElementGetWindow") func _AXUIElementGetWindow(_ e: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 
-enum ClickAction: Equatable { case launch, hide, activate }
-/// Windows taskbar behaviour: click opens, click again on the front app hides it.
-func clickAction(running: Bool, frontmost: Bool, hidden: Bool) -> ClickAction {
+/// Brings one window of an app to the front and leaves its other windows where they are. macOS has no public call for that
+/// (making the app frontmost brings them all), so this is what AltTab does. False when the system no longer has these calls.
+func focusOnly(_ wid: CGWindowID, pid: pid_t) -> Bool {
+    typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+    typealias SetFront = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
+    typealias Post = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
+    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    guard wid != 0, let get = dlsym(dlopen(nil, RTLD_NOW), "GetProcessForPID"), let front = dlsym(sky, "_SLPSSetFrontProcessWithOptions"),
+          let post = dlsym(sky, "SLPSPostEventRecordTo") else { return false }
+    var psn = ProcessSerialNumber()
+    guard unsafeBitCast(get, to: GetPSN.self)(pid, &psn) == noErr else { return false }
+    _ = unsafeBitCast(front, to: SetFront.self)(&psn, wid, 0x200)   // 0x200: as if the user had clicked that window
+    var record = [UInt8](repeating: 0, count: 0xf8), id = wid       // the "make this the key window" record, pressed then released
+    record[0x04] = 0xf8; record[0x3a] = 0x10
+    memcpy(&record[0x3c], &id, 4); memset(&record[0x20], 0xff, 0x10)
+    for phase: UInt8 in [1, 2] { record[0x08] = phase; _ = unsafeBitCast(post, to: Post.self)(&psn, &record) }
+    return true
+}
+
+enum ClickAction: Equatable { case launch, hide, activate, pick }
+/// Windows taskbar behaviour: click opens, click again on the front app hides it, and an app with several windows shows them to pick from.
+func clickAction(running: Bool, frontmost: Bool, hidden: Bool, windows: Int = 1) -> ClickAction {
     if !running { return .launch }
+    if windows > 1 { return .pick }
     return frontmost && !hidden ? .hide : .activate
 }
 
@@ -280,8 +300,10 @@ func subfolders(_ d: String) -> [String] {
     }
 
     func click(_ t: Tile) {
-        closePreview()
-        switch clickAction(running: t.app != nil, frontmost: t.app?.processIdentifier == front, hidden: t.app?.isHidden ?? false) {
+        let action = clickAction(running: t.app != nil, frontmost: t.app?.processIdentifier == front, hidden: t.app?.isHidden ?? false, windows: t.windows)   // windows is 0 without Accessibility
+        if action != .pick { closePreview() }
+        switch action {
+        case .pick: hoverTask?.cancel(); Task { await showPreview(t) }
         case .hide: t.app?.hide()
         // openApplication on a running app activates it and sends "reopen", like a Dock click (brings back a window if none)
         case .launch, .activate: NSWorkspace.shared.openApplication(at: t.url, configuration: .init())
@@ -402,9 +424,12 @@ func subfolders(_ d: String) -> [String] {
     func raise(_ w: Win) {
         guard let app = preview?.app else { return }
         AXUIElementSetAttributeValue(w.ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        AXUIElementPerformAction(w.ax, kAXRaiseAction as CFString)
+        // Only the window that was picked comes forward. The fallback brings the whole app, every window of it:
         // AX "frontmost" works from a background app; NSRunningApplication.activate is refused since macOS 14
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if !focusOnly(w.wid, pid: app.processIdentifier) {
+            AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        AXUIElementPerformAction(w.ax, kAXRaiseAction as CFString)
         closePreview()
     }
 }
@@ -709,6 +734,7 @@ struct BarView: View {
 
 struct PreviewView: View {
     @ObservedObject var bar: Bar
+    @State private var hovered: Int?   // the window under the pointer, lit up like a taskbar button
     var body: some View {
         if let t = bar.preview {
             VStack(spacing: 12) {
@@ -722,7 +748,8 @@ struct PreviewView: View {
                             }.frame(width: 200, height: 130)
                             Text(w.title.isEmpty ? t.name : w.title).font(.system(size: 12)).lineLimit(1).frame(maxWidth: 200)
                         }
-                        .padding(6).background(Color.white.opacity(0.001)).contentShape(Rectangle())
+                        .padding(6).background(Color.white.opacity(hovered == w.id ? 0.18 : 0.001), in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
+                        .onHover { hovered = $0 ? w.id : (hovered == w.id ? nil : hovered) }
                         .onTapGesture { bar.raise(w) }
                     }
                 }
@@ -732,7 +759,7 @@ struct PreviewView: View {
             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             .environment(\.colorScheme, .dark)
             .onHover { bar.hoverPreview($0) }
-            .onChange(of: bar.wins.count) { if let t = bar.preview { bar.placePreview(over: t.id) } }
+            .onChange(of: bar.wins.count) { hovered = nil; if let t = bar.preview { bar.placePreview(over: t.id) } }   // another app's windows: nothing is lit yet
         }
     }
 }
@@ -772,6 +799,12 @@ final class BarPanel: NSPanel {
             let wifi = CWWiFiClient.shared().interface(), named = (wifi?.cachedScanResults() ?? []).filter { $0.ssid != nil }.count
             print("location status:", CLLocationManager().authorizationStatus.rawValue, "current name known:", wifi?.ssid() != nil, "named networks from the last scan:", named); exit(0)
         }
+        if let i = args.firstIndex(of: "--focusonly"), i + 2 < args.count {   // --focusonly <pid> <window id>: bring that one window forward (testing)
+            let pid = pid_t(args[i + 1]) ?? 0, wid = CGWindowID(args[i + 2]) ?? 0
+            print("focusOnly:", focusOnly(wid, pid: pid))
+            for w in axWindows(pid) { var id: CGWindowID = 0; _ = _AXUIElementGetWindow(w, &id); if id == wid { AXUIElementPerformAction(w, kAXRaiseAction as CFString) } }   // as raise(_:) does
+            exit(0)
+        }
         if args.contains("--btcheck") {   // what the Bluetooth list is built from, and the list itself (testing)
             for d in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] {
                 print("paired:", d.name ?? "-", "| …" + String((d.addressString ?? "").suffix(5)), "| class", d.classOfDevice, "| connected", d.isConnected(),
@@ -792,6 +825,7 @@ final class BarPanel: NSPanel {
             precondition(clickAction(running: true, frontmost: true, hidden: false) == .hide)
             precondition(clickAction(running: true, frontmost: true, hidden: true) == .activate)
             precondition(clickAction(running: true, frontmost: false, hidden: false) == .activate)
+            precondition(clickAction(running: true, frontmost: true, hidden: false, windows: 2) == .pick && clickAction(running: false, frontmost: false, hidden: false, windows: 2) == .launch)
             var order = ["a", "b", "c", "d"]   // movePin's index rule, dragging right then left
             order.move(fromOffsets: [0], toOffset: 2 + 1); precondition(order == ["b", "c", "a", "d"])
             order.move(fromOffsets: [2], toOffset: 0); precondition(order == ["a", "b", "c", "d"])
