@@ -288,8 +288,8 @@ func subfolders(_ d: String) -> [String] {
     }
 
     func emptyTrash() {
-        NSApp.activate()
         let a = NSAlert()
+        a.window.styleMask.insert(.nonactivatingPanel)   // takes clicks without Sill in front: macOS may refuse to activate it, and then the first click was lost
         a.messageText = "Empty the Trash?"
         a.informativeText = "Everything in the Trash is deleted for good. This can't be undone."
         a.addButton(withTitle: "Empty Trash"); a.addButton(withTitle: "Cancel")
