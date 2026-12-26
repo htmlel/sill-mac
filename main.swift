@@ -30,6 +30,43 @@ func focusOnly(_ wid: CGWindowID, pid: pid_t) -> Bool {
 }
 
 enum ClickAction: Equatable { case launch, hide, activate, pick }
+
+func bringAllForward(_ pid: pid_t) {
+    // AX "frontmost" works from a background app; NSRunningApplication.activate is refused since macOS 14
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+}
+
+func windowID(_ w: AXUIElement) -> CGWindowID { var id: CGWindowID = 0; _ = _AXUIElementGetWindow(w, &id); return id }
+
+/// Only this window comes forward. The fallback brings the whole app, every window of it.
+func bringForward(_ w: AXUIElement, pid: pid_t) {
+    if !focusOnly(windowID(w), pid: pid) { bringAllForward(pid) }
+    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+}
+
+/// Presses a File-menu item without lifting the app's other windows.
+@MainActor func pressCommand(_ title: String, pid: pid_t) {
+    func press() { if let i = Bar.fileMenuItems(pid).first(where: { $0.title == title })?.item { AXUIElementPerformAction(i, kAXPressAction as CFString) } }
+    let windows = axWindows(pid), before = Set(windows.map(windowID))
+    let main = windows.first { !(attr($0, kAXMinimizedAttribute) as? Bool ?? false) }
+    guard let main, !(NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) else {   // nothing on screen to lift
+        bringAllForward(pid)
+        return DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { press() }   // some apps only enable their menu items once they are in front
+    }
+    guard title.hasPrefix("New"), !title.contains("Tab") else {   // a tab or an "Open…" panel belongs to the app's front window
+        bringForward(main, pid: pid)
+        return DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { press() }
+    }
+    press()
+    Task {
+        for _ in 0..<20 {
+            try? await Task.sleep(for: .milliseconds(100))
+            if let new = axWindows(pid).first(where: { !before.contains(windowID($0)) }) { return bringForward(new, pid: pid) }
+        }
+        bringForward(main, pid: pid)   // a new note or the like: it is in the front window
+    }
+}
+
 /// Windows taskbar behaviour: click opens, click again on the front app hides it, and an app with several windows shows them to pick from.
 func clickAction(running: Bool, frontmost: Bool, hidden: Bool, windows: Int = 1) -> ClickAction {
     if !running { return .launch }
@@ -358,11 +395,7 @@ func subfolders(_ d: String) -> [String] {
     func run(_ title: String, in t: Tile) {
         guard let pid = t.app?.processIdentifier else { return }
         closePreview()
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        // some apps only enable their menu items once they are in front
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            if let item = Bar.fileMenuItems(pid).first(where: { $0.title == title })?.item { AXUIElementPerformAction(item, kAXPressAction as CFString) }
-        }
+        pressCommand(title, pid: pid)
     }
 
     // MARK: previews
@@ -424,12 +457,7 @@ func subfolders(_ d: String) -> [String] {
     func raise(_ w: Win) {
         guard let app = preview?.app else { return }
         AXUIElementSetAttributeValue(w.ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        // Only the window that was picked comes forward. The fallback brings the whole app, every window of it:
-        // AX "frontmost" works from a background app; NSRunningApplication.activate is refused since macOS 14
-        if !focusOnly(w.wid, pid: app.processIdentifier) {
-            AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        }
-        AXUIElementPerformAction(w.ax, kAXRaiseAction as CFString)
+        bringForward(w.ax, pid: app.processIdentifier)
         closePreview()
     }
 }
@@ -804,6 +832,10 @@ final class BarPanel: NSPanel {
             print("focusOnly:", focusOnly(wid, pid: pid))
             for w in axWindows(pid) { var id: CGWindowID = 0; _ = _AXUIElementGetWindow(w, &id); if id == wid { AXUIElementPerformAction(w, kAXRaiseAction as CFString) } }   // as raise(_:) does
             exit(0)
+        }
+        if let i = args.firstIndex(of: "--command"), i + 2 < args.count {   // --command <pid> <File menu title>: what the right-click item does (testing)
+            pressCommand(args[i + 2], pid: pid_t(args[i + 1]) ?? 0)
+            RunLoop.main.run(until: Date().addingTimeInterval(3)); exit(0)
         }
         if args.contains("--btcheck") {   // what the Bluetooth list is built from, and the list itself (testing)
             for d in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] {
